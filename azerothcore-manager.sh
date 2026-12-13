@@ -8733,7 +8733,7 @@ PLAYERBOTS_RECOMMENDED=(
     "MaxMovementSearchTime|5"
     "AutoGearQualityLimit|4"
     "RandomGearQualityLimit|4"
-    "RandomGearLoweringChance|0.7"
+    "RandomGearLoweringChance|0.75"
     "SyncLevelWithPlayers|1"
     "RandomBotConcentrateInPlayerZone|1"
     "ResetBotLevel.Enabled|1"
