@@ -10288,14 +10288,16 @@ write_ahbot_config() {
         echo "AuctionHouseBot.EnableSeller = true" >> "$conf"
     fi
 
-    # The buyer bot buys players' auctions at fair prices.
-    if grep -q '^AuctionHouseBot.Buyer.Enabled' "$conf"; then
-        sed -i "s|^AuctionHouseBot.Buyer.Enabled.*\$|AuctionHouseBot.Buyer.Enabled = true|" "$conf"
-    else
-        echo "AuctionHouseBot.Buyer.Enabled = true" >> "$conf"
-    fi
+    # The buyer bot buys players' auctions at fair prices, at a random
+    # 5-60 minutes between looks and 1-2 auctions each time, so it
+    # feels like a player, not a machine (the module reads "X:Y" as a
+    # random range, never below 1).
+    conf_set_value "$conf" "AuctionHouseBot.Buyer.Enabled" "true"
+    conf_set_value "$conf" "AuctionHouseBot.MinutesBetweenBuyCycle" "5:60"
+    conf_set_value "$conf" "AuctionHouseBot.Buyer.BuyCandidatesPerBuyCycle" "1:2"
 
     success "mod_ahbot.conf updated: GUIDs = ${guid}, EnableSeller = true, Buyer.Enabled = true"
+    info "The buyer looks at the auction house every 5-60 minutes (random), 1-2 auctions each time."
 
     return 0
 }
