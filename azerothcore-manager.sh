@@ -8041,6 +8041,205 @@ ollama_chat_change_model() {
     return 0
 }
 
+# ------------------------------------------------------------
+# mod-ollama-chat: Autopilot (experimental)
+#
+# The model plays the selected bots (quests, travel, trainers,
+# groups). In a group with a real player it only picks combat
+# actions: the player leads. Only the basics are offered here;
+# everything else keeps the module's defaults.
+# ------------------------------------------------------------
+
+OLLAMA_CHAT_AUTOPILOT_MAX_SUGGESTED=5
+
+ollama_chat_has_autopilot() {
+    # True when the installed mod-ollama-chat has the autopilot.
+    grep -q "^OllamaChat.Autopilot.Enable" \
+        "$CORE_DIR/modules/mod-ollama-chat/conf/mod_ollama_chat.conf.dist" 2>/dev/null
+}
+
+ollama_chat_ap_get() {
+    # $1 = conf, $2 = key suffix, $3 = default (when the key is missing).
+    local v
+    v="$(read_key_value "$1" "OllamaChat.Autopilot.$2")"
+    v="${v//\"/}"
+    echo "${v:-$3}"
+}
+
+ollama_chat_ap_onoff() {
+    [[ "$1" == "0" ]] && echo "off" || echo "on"
+}
+
+ollama_chat_ap_requests_label() {
+    case "$1" in
+        0) echo "off" ;;
+        2) echo "they obey" ;;
+        *) echo "they decide" ;;
+    esac
+}
+
+ollama_chat_autopilot_label() {
+
+    # $1 = conf. One line for the Configure summary.
+
+    local conf="$1" who=() max
+
+    if [[ "$(ollama_chat_ap_get "$conf" Enable 0)" != "1" ]]; then
+        echo "off"
+        return
+    fi
+
+    [[ "$(ollama_chat_ap_get "$conf" Select.AltBots 0)" == "1" ]] && who+=("your bots")
+    [[ "$(ollama_chat_ap_get "$conf" Select.RealPlayerGuilds 0)" == "1" ]] && who+=("your guild")
+    [[ "$(ollama_chat_ap_get "$conf" Select.RandomBotPercent 0)" != "0" ]] &&
+        who+=("$(ollama_chat_ap_get "$conf" Select.RandomBotPercent 0)% random")
+
+    max="$(ollama_chat_ap_get "$conf" MaxEnrolled 0)"
+    [[ "$max" == "0" ]] && max="no limit"
+
+    local IFS=","
+    echo "on (${who[*]:-only bots you pick}; max $max)"
+}
+
+ollama_chat_autopilot_menu() {
+
+    # $1 = conf.
+
+    local conf="$1" choice v
+
+    if ! ollama_chat_has_autopilot; then
+        echo
+        error "This version of mod-ollama-chat has no autopilot."
+        info "Update it first: Modules > mod-ollama-chat > Update (then restart)."
+        return 1
+    fi
+
+    while true; do
+
+        header "AzerothCore Modules"
+        echo "mod-ollama-chat: Autopilot (experimental)"
+        echo "────────────────────────────────────────"
+        echo
+
+        info "Notes"
+        echo "  - The model plays the chosen bots: quests, travel, trainers, groups."
+        echo "  - In a group with you, you lead: the model only picks their combat"
+        echo "    actions. Out of the group they go on with their own plans."
+        echo "  - Talk to them to ask for things (\"come here\", \"help me with the wolves\")."
+        echo "  - Every bot that plans is extra work for the model: keep few on CPU."
+        echo "  - One bot by hand: whisper it \"nc +autopilot\" (your own bots), or"
+        echo "    .ollama autopilot on|off <bot> as GM."
+        echo "  - Applies on the next worldserver restart."
+        echo
+
+        local max
+        max="$(ollama_chat_ap_get "$conf" MaxEnrolled 0)"
+        [[ "$max" == "0" ]] && max="no limit"
+
+        printf "  1  %-30s [%s]\n" "Enable / Disable" "$(ollama_chat_ap_onoff "$(ollama_chat_ap_get "$conf" Enable 0)")"
+        echo
+        printf "  2  %-30s [%s]\n" "Your bots (alts, added bots)" "$(ollama_chat_ap_onoff "$(ollama_chat_ap_get "$conf" Select.AltBots 0)")"
+        printf "  3  %-30s [%s]\n" "Bots in your guild" "$(ollama_chat_ap_onoff "$(ollama_chat_ap_get "$conf" Select.RealPlayerGuilds 0)")"
+        printf "  4  %-30s [%s%%]\n" "Random bots" "$(ollama_chat_ap_get "$conf" Select.RandomBotPercent 0)"
+        echo
+        printf "  5  %-30s [%s]\n" "Max bots" "$max"
+        printf "  6  %-30s [%s]\n" "Player requests" "$(ollama_chat_ap_requests_label "$(ollama_chat_ap_get "$conf" PlayerRequests 1)")"
+        echo
+        echo "  0  Back"
+        echo
+
+        read -r -p "Select: " choice || return 0
+
+        case "$choice" in
+
+            1)
+                if [[ "$(ollama_chat_ap_get "$conf" Enable 0)" == "1" ]]; then
+                    conf_set_value "$conf" "OllamaChat.Autopilot.Enable" 0
+                    success "Autopilot off."
+                else
+                    conf_set_value "$conf" "OllamaChat.Autopilot.Enable" 1
+                    success "Autopilot on."
+                    if [[ "$(ollama_chat_ap_get "$conf" MaxEnrolled 0)" == "0" ]]; then
+                        conf_set_value "$conf" "OllamaChat.Autopilot.MaxEnrolled" "$OLLAMA_CHAT_AUTOPILOT_MAX_SUGGESTED"
+                        info "Max bots set to $OLLAMA_CHAT_AUTOPILOT_MAX_SUGGESTED to keep the CPU load low (option 5)."
+                    fi
+                    if [[ "$(ollama_chat_ap_get "$conf" Select.AltBots 0)" != "1" ]] &&
+                       [[ "$(ollama_chat_ap_get "$conf" Select.RealPlayerGuilds 0)" != "1" ]] &&
+                       [[ "$(ollama_chat_ap_get "$conf" Select.RandomBotPercent 0)" == "0" ]]; then
+                        warning "No bots chosen yet (options 2-4): only bots you pick by hand will use it."
+                    fi
+                fi
+                pause
+                ;;
+
+            2|3)
+                local key="Select.AltBots"
+                [[ "$choice" == "3" ]] && key="Select.RealPlayerGuilds"
+                if [[ "$(ollama_chat_ap_get "$conf" "$key" 0)" == "1" ]]; then
+                    conf_set_value "$conf" "OllamaChat.Autopilot.$key" 0
+                else
+                    conf_set_value "$conf" "OllamaChat.Autopilot.$key" 1
+                fi
+                ;;
+
+            4)
+                echo
+                info "Share of random bots the model plays (0-100). The same bots stay"
+                info "chosen; Max bots still caps the total."
+                read -r -p "Random bots % [$(ollama_chat_ap_get "$conf" Select.RandomBotPercent 0)]: " v
+                if [[ -n "$v" ]]; then
+                    if [[ "$v" =~ ^[0-9]+$ ]] && (( v <= 100 )); then
+                        conf_set_value "$conf" "OllamaChat.Autopilot.Select.RandomBotPercent" "$v"
+                        success "Random bots: $v%."
+                    else
+                        error "Use a number from 0 to 100."
+                    fi
+                fi
+                pause
+                ;;
+
+            5)
+                echo
+                info "Most bots the model plays at once (0 = no limit). On CPU only, keep"
+                info "it around $OLLAMA_CHAT_AUTOPILOT_MAX_SUGGESTED: every bot asks the model for plans."
+                read -r -p "Max bots [$(ollama_chat_ap_get "$conf" MaxEnrolled 0)]: " v
+                if [[ -n "$v" ]]; then
+                    if [[ "$v" =~ ^[0-9]+$ ]] && (( v <= 1000 )); then
+                        conf_set_value "$conf" "OllamaChat.Autopilot.MaxEnrolled" "$v"
+                        success "Max bots: $([[ "$v" == "0" ]] && echo "no limit" || echo "$v")."
+                        [[ "$v" == "0" ]] && warning "No limit: with many bots chosen, the model can't keep up."
+                    else
+                        error "Use a number from 0 to 1000."
+                    fi
+                fi
+                pause
+                ;;
+
+            6)
+                echo
+                echo "  1  Off           chat never changes what they do"
+                echo "  2  They decide   they may agree or decline, in character"
+                echo "  3  They obey     your requests go before their own plans"
+                echo
+                read -r -p "Select (Enter = keep): " v
+                case "$v" in
+                    1) conf_set_value "$conf" "OllamaChat.Autopilot.PlayerRequests" 0 ;;
+                    2) conf_set_value "$conf" "OllamaChat.Autopilot.PlayerRequests" 1 ;;
+                    3) conf_set_value "$conf" "OllamaChat.Autopilot.PlayerRequests" 2 ;;
+                    "") ;;
+                    *) error "Invalid selection."; pause ;;
+                esac
+                ;;
+
+            0) return 0 ;;
+
+            *) error "Invalid selection."; sleep 1 ;;
+
+        esac
+
+    done
+}
+
 ollama_chat_configure_menu() {
 
     local conf choice
@@ -8063,6 +8262,8 @@ ollama_chat_configure_menu() {
             info "Roleplay: $(ollama_chat_roleplay_label "$conf")"
             info "Activity: $(ollama_chat_activity_label "$(ollama_chat_current_activity "$conf")")"
             info "Typing  : $(ollama_chat_typing_label "$conf")"
+            ollama_chat_has_autopilot &&
+                info "Autopilot: $(ollama_chat_autopilot_label "$conf")"
             echo
         fi
 
@@ -8073,13 +8274,15 @@ ollama_chat_configure_menu() {
         echo "  5  Activity"
         echo "  6  Typing simulation"
         echo
+        echo "  7  Autopilot (experimental)"
+        echo
         echo "  0  Back"
         echo
 
         read -r -p "Select: " choice || exit 0
 
         case "$choice" in
-            1|2|3|4|5|6)
+            1|2|3|4|5|6|7)
                 if [[ -z "$conf" ]]; then
                     error "mod_ollama_chat.conf could not be prepared."
                     pause
@@ -8106,6 +8309,7 @@ ollama_chat_configure_menu() {
                     4) ollama_chat_set_roleplay "$conf" ;;
                     5) ollama_chat_set_activity "$conf" ;;
                     6) ollama_chat_set_typing "$conf" ;;
+                    7) ollama_chat_autopilot_menu "$conf" ;;
                 esac
 
                 after="$(cksum < "$conf" 2>/dev/null)"
