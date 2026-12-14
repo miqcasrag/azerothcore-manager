@@ -87,3 +87,8 @@ Each backup is two linked files in `backups/`:
 A restore needs both. The configuration archive contains secrets
 (database password, API keys): keep it private. AutoSleep and AutoBackup
 settings are not included.
+
+## Disclaimer
+
+This script was written with the help of an AI assistant. Review it
+before running it on your system and use it at your own risk.
