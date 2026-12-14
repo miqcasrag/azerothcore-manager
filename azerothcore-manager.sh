@@ -8711,6 +8711,7 @@ PLAYERBOTS_SETTINGS=(
     "reset|ResetBotLevel.IgnoreGuildBotsWithRealPlayers|Skip reset in real players' guilds|onoff|0|1|On = bots in a guild led by a real player are never reset."
 
     "gear|RandomGearQualityLimit|Max gear quality|int|1|5|Highest quality bots get, on their own gear and with the autogear command (sets RandomGearQualityLimit and AutoGearQualityLimit together): 1 normal, 2 uncommon, 3 rare, 4 epic, 5 legendary."
+    "gear|RandomGearScoreLimit|Max item level (random bots)|int|0|400|Highest item level random bots get at the max gear quality (one quality lower may go about 10% higher). 0 = no limit. WotLK: 200/213 = Naxxramas 10/25, 232/245 = Ulduar, 264 = Icecrown 25. TBC: 125 = Karazhan. Vanilla: 66 = Molten Core."
     "gear|RandomGearLoweringChance|Chance of less-optimized gear|float|0|1|Chance a random bot gets less-than-optimized gear. 0 = never, 1 = always."
     "gear|LimitGearExpansion|Limit gear by expansion|onoff|0|1|On = bots don't equip TBC gear until 61 or WotLK gear until 71."
 
@@ -8733,6 +8734,7 @@ PLAYERBOTS_RECOMMENDED=(
     "MaxMovementSearchTime|5"
     "AutoGearQualityLimit|4"
     "RandomGearQualityLimit|4"
+    "RandomGearScoreLimit|213"
     "RandomGearLoweringChance|0.75"
     "SyncLevelWithPlayers|1"
     "RandomBotConcentrateInPlayerZone|1"
@@ -8742,7 +8744,7 @@ PLAYERBOTS_RECOMMENDED=(
 PLAYERBOTS_RECOMMENDED_PERF=(
     DisabledWithoutRealPlayer DisableMoveSplinePath
     MaxMovementSearchTime AutoGearQualityLimit RandomGearQualityLimit
-    RandomGearLoweringChance
+    RandomGearScoreLimit RandomGearLoweringChance
 )
 
 # Settings shown as one that set a second key too: shown|also-set.
