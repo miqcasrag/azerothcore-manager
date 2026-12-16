@@ -71,7 +71,14 @@ detected addresses (LAN, Tailscale, Internet) or typing your own.
 ### 7. Setup
 - **Install** — a new install, or **restore from a backup** (from a file
   or from rclone).
-- **Update** — core, Playerbots and modules, keeping your settings.
+- **Update** — first the script itself from this repository (the old
+  copy is kept as `.bak`), then AzerothCore with Playerbots, each
+  module and `ac-ollama`, showing their new changes and asking one by
+  one (`l` lists every change, or Ollama's release notes), keeping
+  your settings. Everything accepted is built once at the end
+  (`ac-ollama` needs no build). The main menu checks for updates
+  every time it opens (in the background) and offers them with `u`;
+  without a connection the check is skipped.
 - **Rebuild** — recompile the server.
 - **Uninstall** — full removal, Docker images included; offers a final backup first.
 

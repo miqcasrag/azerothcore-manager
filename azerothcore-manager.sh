@@ -40,6 +40,10 @@ set -o pipefail
 # ============================================================
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+# The script file itself (symlinks resolved) and the arguments it was
+# started with -- used by the self-update to swap the file and re-open it.
+SCRIPT_PATH="$(readlink -f -- "${BASH_SOURCE[0]}")"
+SCRIPT_ARGS=("$@")
 CORE_DIR="$SCRIPT_DIR/azerothcore-wotlk"
 
 # ============================================================
@@ -2726,6 +2730,23 @@ update_core() {
 
     header
 
+    echo "Update"
+    echo "────────────────────────────────────────"
+    echo
+
+    # The main menu's background check uses git too: let it finish.
+    update_check_wait
+
+    # First the script itself: if it updates, it re-opens and comes
+    # back here (AC_SELF_UPDATED set) to carry on.
+    if [[ -n "${AC_SELF_UPDATED:-}" ]]; then
+        unset AC_SELF_UPDATED
+        success "Script updated."
+    else
+        self_update_run "${UPDATE_FROM:-setup}"
+    fi
+    echo
+
     check_core || {
         pause
         return
@@ -2736,50 +2757,146 @@ update_core() {
         return
     }
 
-    echo "Update"
-    echo "────────────────────────────────────────"
-    echo
+    # --------------------------------------------------------
+    # What's new: AzerothCore + mod-playerbots (asked together,
+    # they go hand in hand), then each module, one by one.
+    # --------------------------------------------------------
 
-    info "Checking for AzerothCore updates..."
+    info "Checking for updates..."
 
-    if ! git -C "$CORE_DIR" fetch origin "$CORE_BRANCH"; then
+    local failed=() order=() uptodate=() accepted=() declined=()
+    local -A count=()
+    local name dir ref n rc
 
-        error "Failed to fetch updates."
-        pause
-        return
+    mapfile -t failed < <(update_fetch_repos "$UPDATE_FETCH_TIMEOUT")
 
+    while IFS="|" read -r name dir ref; do
+        order+=("$name")
+        in_list "$name" "${failed[@]}" && continue
+        n="$(git -C "$dir" rev-list --count "HEAD..$ref" 2>/dev/null)"
+        if [[ ! "$n" =~ ^[0-9]+$ ]]; then
+            failed+=("$name")
+            continue
+        fi
+        count[$name]="$n"
+        [[ "$n" -eq 0 ]] && uptodate+=("$(update_label "$name")")
+    done < <(update_repos)
+
+    # ac-ollama (LLM modules): a Docker image, checked on Docker Hub.
+    local ollama_new=0 ollama_remote="" ollama_locals=""
+
+    if ollama_container_configured; then
+        ollama_locals="$(ollama_local_digests)"
+        if [[ -n "$ollama_locals" ]]; then
+            if ollama_remote="$(ollama_remote_digest)" && [[ -n "$ollama_remote" ]]; then
+                UPDATE_OLLAMA_REMOTE="$ollama_remote"
+                if grep -qxF "$ollama_remote" <<< "$ollama_locals"; then
+                    uptodate+=("$OLLAMA_CONTAINER")
+                else
+                    ollama_new=1
+                fi
+            else
+                failed+=("$OLLAMA_CONTAINER")
+            fi
+        fi
     fi
 
-    local current_commit
-    local latest_commit
+    echo
 
-    current_commit="$(
-        git -C "$CORE_DIR" rev-parse HEAD
-    )"
+    [[ "${#uptodate[@]}" -gt 0 ]] && echo "Up to date: $(join_by ", " "${uptodate[@]}")"
 
-    latest_commit="$(
-        git -C "$CORE_DIR" rev-parse "origin/$CORE_BRANCH"
-    )"
+    for name in "${failed[@]}"; do
+        warning "$(update_label "$name") -- couldn't check (no connection, or too slow)"
+    done
+
+    local core_n="${count[core]:-0}" pb_n="${count[mod-playerbots]:-0}"
+    local do_core=0 do_pb=0 do_ollama=0 what=""
+
+    # Local changes in AzerothCore's own files: say so now and leave
+    # it out, rather than cancelling everything after the questions.
+    # (volumes/, .env and the override aren't part of the repo.)
+    if [[ "$core_n" -gt 0 ]] &&
+       [[ -n "$(git -C "$CORE_DIR" status --porcelain --untracked-files=no 2>/dev/null)" ]]; then
+        echo
+        warning "AzerothCore has $core_n new changes, but its files have local changes:"
+        echo
+        git -C "$CORE_DIR" status --short --untracked-files=no
+        echo
+        info "AzerothCore is left out of this update so they aren't overwritten."
+        core_n=0
+    fi
+
+    if [[ "$core_n" -gt 0 && "$pb_n" -gt 0 ]]; then
+        what="AzerothCore and mod-playerbots"
+    elif [[ "$core_n" -gt 0 ]]; then
+        what="AzerothCore"
+    elif [[ "$pb_n" -gt 0 ]]; then
+        what="mod-playerbots"
+    fi
+
+    if [[ -n "$what" ]]; then
+        echo
+        [[ "$core_n" -gt 0 ]] &&
+            update_show_changes "AzerothCore ($CORE_BRANCH branch)" "$CORE_DIR" "origin/$CORE_BRANCH"
+        [[ "$pb_n" -gt 0 ]] &&
+            update_show_changes "mod-playerbots" "$CORE_DIR/modules/mod-playerbots" "@{u}"
+        echo
+        update_ask "$what" update_list_core_pb "$core_n" "$pb_n"
+        rc=$?
+        [[ "$rc" -eq 2 ]] && return
+        if [[ "$rc" -eq 0 ]]; then
+            [[ "$core_n" -gt 0 ]] && do_core=1
+            [[ "$pb_n" -gt 0 ]] && do_pb=1
+        fi
+    fi
+
+    for name in "${order[@]}"; do
+        [[ "$name" == "core" || "$name" == "mod-playerbots" ]] && continue
+        [[ "${count[$name]:-0}" -gt 0 ]] || continue
+        echo
+        update_show_changes "$name" "$CORE_DIR/modules/$name" "@{u}"
+        echo
+        update_ask "$name" update_list_all "$name" "$CORE_DIR/modules/$name" "@{u}"
+        rc=$?
+        [[ "$rc" -eq 2 ]] && return
+        if [[ "$rc" -eq 0 ]]; then
+            accepted+=("$name")
+        else
+            declined+=("$name")
+        fi
+    done
+
+    if [[ "$ollama_new" -eq 1 ]]; then
+        echo
+        ollama_show_update "$ollama_remote"
+        echo
+        update_ask "$OLLAMA_CONTAINER" ollama_release_notes "$OLLAMA_OLD_VERSION" "$OLLAMA_NEW_VERSION"
+        rc=$?
+        [[ "$rc" -eq 2 ]] && return
+        [[ "$rc" -eq 0 ]] && do_ollama=1
+    fi
+
+    if [[ "$do_core" -eq 0 && "$do_pb" -eq 0 && "${#accepted[@]}" -eq 0 ]]; then
+        echo
+        if [[ "$do_ollama" -eq 1 ]]; then
+            # Only ac-ollama: no build, no server restart.
+            update_ollama_container || true
+        elif [[ -n "$what" || "${#declined[@]}" -gt 0 || "$ollama_new" -eq 1 ]]; then
+            info "Nothing was updated."
+        elif [[ "${#failed[@]}" -eq 0 ]]; then
+            success "Everything is up to date."
+        fi
+        pause
+        return
+    fi
 
     # Anything that changes code means a rebuild at the end.
     local code_changed=0
 
-    local update_core_now=0
+    # ac-ollama is only updated when asked above, not per LLM module.
+    local OLLAMA_UPDATED=1
 
-    if [[ "$current_commit" == "$latest_commit" ]]; then
-        success "AzerothCore is already up to date."
-    else
-        echo
-        info "New AzerothCore commits are available."
-        echo
-        if confirm "Update AzerothCore?"; then
-            update_core_now=1
-        else
-            info "Core update skipped -- continuing with the modules."
-        fi
-    fi
-
-    if [[ "$update_core_now" -eq 1 ]]; then
+    if [[ "$do_core" -eq 1 ]]; then
 
         echo
 
@@ -2822,7 +2939,7 @@ update_core() {
     # Playerbots
     # --------------------------------------------------------
 
-    if [[ -d "$CORE_DIR/modules/mod-playerbots/.git" ]]; then
+    if [[ "$do_pb" -eq 1 ]]; then
 
         echo
         info "Updating mod-playerbots..."
@@ -2850,11 +2967,27 @@ update_core() {
     # Other modules (core -> mod-playerbots -> the rest)
     # --------------------------------------------------------
 
-    echo
-    info "Updating the other installed modules..."
-    echo
+    for name in "${accepted[@]}"; do
+        echo
+        do_update_one "$name"
+    done
 
-    do_update_all
+    [[ "${#accepted[@]}" -gt 0 ]] && clean_module_sql_duplicates
+
+    # ac-ollama, if asked (no build needed for it).
+    if [[ "$do_ollama" -eq 1 ]]; then
+        echo
+        update_ollama_container || true
+    fi
+
+    if [[ ( "$do_core" -eq 1 || "$do_pb" -eq 1 ) && "${#declined[@]}" -gt 0 ]]; then
+        echo
+        if [[ "${#declined[@]}" -eq 1 ]]; then
+            warning "You updated ${what} but not ${declined[0]}: if the build fails, update it too."
+        else
+            warning "You updated ${what} but not $(join_by ", " "${declined[@]}"): if the build fails, update them too."
+        fi
+    fi
 
     # --------------------------------------------------------
     # Synchronize SQL/config
@@ -4553,6 +4686,8 @@ remove_uninstall_images() {
 
 uninstall_server() {
 
+    update_check_wait   # the main menu's check uses git in these folders
+
     # Always a full removal (server files, database, client data).
     # First it offers a final database + configuration backup; then the
     # DELETE confirmation. The backups/ folder is never touched.
@@ -6031,6 +6166,10 @@ manager_dispatch() {
 
 setup_menu() {
 
+    # Re-opened after the script updated itself from Setup > Update:
+    # carry on with the update.
+    [[ "${AC_SELF_UPDATED:-}" == "setup" ]] && update_core
+
     while true; do
 
         header "AzerothCore Setup"
@@ -6081,7 +6220,7 @@ setup_usage() {
     echo
     echo "  (no argument)   interactive menu"
     echo "  install         install AzerothCore + Playerbots (can restore a saved configuration)"
-    echo "  update          update the core, Playerbots and every installed module"
+    echo "  update          update this script, then AzerothCore + Playerbots, each module and ac-ollama (asks one by one)"
     echo "  rebuild         rebuild the Docker images"
     echo "  uninstall       offer a final backup, then remove everything (server, database, images)"
 }
@@ -6315,6 +6454,8 @@ do_install() {
 
     local name="$1" repo="$2" branch="$3"
     local target="$CORE_DIR/modules/$name"
+
+    update_check_wait   # the main menu's check uses git too
 
     if [[ -d "$target" ]]; then
         warning "$name is already installed."
@@ -6812,10 +6953,210 @@ update_ollama_container() {
 
     if compose ps --status running --services 2>/dev/null | grep -qx "$OLLAMA_CONTAINER"; then
         compose up -d "$OLLAMA_CONTAINER" >/dev/null 2>&1 || true
+    elif compose ps -a --services 2>/dev/null | grep -qx "$OLLAMA_CONTAINER"; then
+        # Stopped (e.g. by AutoSleep, which later only starts it):
+        # recreate it with the new image, without starting it.
+        compose up --no-start "$OLLAMA_CONTAINER" >/dev/null 2>&1 || true
+        info "$OLLAMA_CONTAINER is stopped: it uses the new version the next time it starts."
     fi
 
     success "Ollama image up to date."
     return 0
+}
+
+# --- New Ollama version? (Docker Hub, nothing downloaded) -------
+
+OLLAMA_IMAGE_REPO="ollama/ollama"
+OLLAMA_IMAGE_TAG="latest"
+
+ollama_remote_digest() {
+    # Prints the digest of ollama/ollama:latest on Docker Hub: an
+    # anonymous token, then a HEAD request for the manifest (it
+    # doesn't count as a download).
+    local token
+
+    command -v curl > /dev/null 2>&1 || return 1
+
+    token="$(curl -fsS --max-time 15 \
+        "https://auth.docker.io/token?service=registry.docker.io&scope=repository:$OLLAMA_IMAGE_REPO:pull" 2>/dev/null |
+        sed -n 's/.*"token":"\([^"]*\)".*/\1/p')"
+    [[ -n "$token" ]] || return 1
+
+    curl -fsSI --max-time 15 \
+        -H "Authorization: Bearer $token" \
+        -H "Accept: application/vnd.oci.image.index.v1+json" \
+        -H "Accept: application/vnd.docker.distribution.manifest.list.v2+json" \
+        -H "Accept: application/vnd.docker.distribution.manifest.v2+json" \
+        -H "Accept: application/vnd.oci.image.manifest.v1+json" \
+        "https://registry-1.docker.io/v2/$OLLAMA_IMAGE_REPO/manifests/$OLLAMA_IMAGE_TAG" 2>/dev/null |
+        tr -d '\r' |
+        sed -n 's/^[Dd]ocker-[Cc]ontent-[Dd]igest: *//p' |
+        grep -m 1 -E '^sha256:[0-9a-f]{64}$'
+}
+
+ollama_local_digests() {
+    # Digests of the ollama/ollama:latest image on this machine.
+    docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' \
+        "$OLLAMA_IMAGE_REPO:$OLLAMA_IMAGE_TAG" 2>/dev/null | sed -n 's/^[^@]*@//p'
+}
+
+ollama_hub_versions() {
+    # "digest version" for the recent version tags (0.14.0...) on
+    # Docker Hub. Best effort: only used to show version numbers.
+    local chunk name digest
+
+    command -v curl > /dev/null 2>&1 || return 1
+
+    curl -fsS --max-time 15 \
+        "https://hub.docker.com/v2/repositories/$OLLAMA_IMAGE_REPO/tags?page_size=100&ordering=last_updated" 2>/dev/null |
+        sed 's/{"creator"/\n&/g' |
+        while IFS= read -r chunk || [[ -n "$chunk" ]]; do
+            name="$(grep -o '"name":"[^"]*"' <<< "$chunk" | head -n 1 | cut -d'"' -f4)"
+            digest="$(grep -o '"digest":"sha256:[0-9a-f]*"' <<< "$chunk" | tail -n 1 | cut -d'"' -f4)"
+            [[ "$name" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && -n "$digest" ]] && echo "$digest $name"
+        done
+}
+
+OLLAMA_OLD_VERSION=""
+OLLAMA_NEW_VERSION=""
+
+version_gt() {
+    # True when version $1 is newer than $2 (0.40.21 > 0.40.9).
+    [[ "$1" != "$2" ]] &&
+        [[ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | tail -n 1)" == "$1" ]]
+}
+
+ollama_clean_notes() {
+    # Ollama's release notes (Markdown, stdin) made readable in a
+    # terminal: no contributors list, changelog link, "by @user in
+    # https://...", images, headings marks, bold or link syntax.
+    sed -e 's/\r$//' \
+        -e '/^#* *New Contributors/,$d' \
+        -e '/Full Changelog/d' \
+        -E \
+        -e 's/<[^>]*>//g' \
+        -e 's/ by @[A-Za-z0-9_-]+ in https?:[^ ]*$//' \
+        -e 's/ in https:\/\/github\.com\/[^ ]*$//' \
+        -e 's/!?\[([^]]*)\]\([^)]*\)/\1/g' \
+        -e 's/\*\*//g' \
+        -e 's/^#+ *//' \
+        -e 's/^( *)\* /\1- /' |
+        cat -s |
+        sed -e '/./,$!d'
+}
+
+ollama_release_notes() {
+    # "l" at ac-ollama's question. $1 = version installed (may be
+    # empty), $2 = new version (may be empty: then the latest). Shows
+    # GitHub's release notes of every version after $1 up to $2,
+    # newest first, test versions (rc) left out. Returns 1 when
+    # GitHub can't be reached.
+    local old="$1" new="$2" json line tag="" pre="" body version notes shown=0
+    local re_body='^"body": *"(([^"\\]|\\.)*)"'
+
+    command -v curl > /dev/null 2>&1 || {
+        warning "Couldn't get Ollama's release notes (curl is not installed)."
+        return 1
+    }
+
+    json="$(curl -fsS --max-time 20 -H "Accept: application/vnd.github+json" \
+        "https://api.github.com/repos/ollama/ollama/releases?per_page=100" 2>/dev/null)"
+
+    if [[ -z "$json" ]]; then
+        warning "Couldn't get Ollama's release notes."
+        return 1
+    fi
+
+    # One key per line, also if the JSON comes on a single line.
+    json="${json//\"tag_name\":/$'\n'\"tag_name\":}"
+    json="${json//\"prerelease\":/$'\n'\"prerelease\":}"
+    json="${json//\"body\":/$'\n'\"body\":}"
+
+    while IFS= read -r line; do
+        line="${line#"${line%%[![:space:]]*}"}"
+        case "$line" in
+            '"tag_name":'*)
+                tag="${line#*:}"
+                tag="${tag#*\"}"
+                tag="${tag%%\"*}"
+                tag="${tag#v}"
+                pre=""
+                ;;
+            '"prerelease":'*)
+                pre="${line#*:}"
+                pre="${pre//[[:space:],]/}"
+                pre="${pre:0:4}"
+                ;;
+            '"body":'*)
+                [[ -n "$tag" && "$pre" != "true" && "$tag" =~ ^[0-9]+(\.[0-9]+)+$ ]] || continue
+                version="$tag"
+                tag=""
+                # Releases come newest first.
+                if [[ -z "$new" ]]; then
+                    new="$version"
+                fi
+                version_gt "$version" "$new" && continue
+                [[ -n "$old" ]] && ! version_gt "$version" "$old" && break
+                if [[ "$line" =~ $re_body ]]; then
+                    body="${BASH_REMATCH[1]}"
+                    body="${body//\\\"/\"}"
+                    body="${body//\\\//\/}"
+                    notes="$(printf '%b' "$body" | strip_control | ollama_clean_notes)"
+                else
+                    notes=""
+                fi
+                echo -e "${BOLD}Ollama $version${RESET}"
+                echo "────────────────────────────────────────"
+                if [[ -n "${notes//[[:space:]]/}" ]]; then
+                    printf '%s\n' "$notes"
+                else
+                    echo "(no notes for this version)"
+                fi
+                echo
+                shown=$((shown + 1))
+                # Version installed unknown: only the new one.
+                [[ -z "$old" ]] && break
+                ;;
+        esac
+    done <<< "$json"
+
+    if [[ "$shown" -eq 0 ]]; then
+        echo "(no release notes found for this version)"
+    fi
+
+    return 0
+}
+
+ollama_show_update() {
+    # $1 = the new digest. "ac-ollama -- a new Ollama version is
+    # available (0.13.5 → 0.14.0)", or without the numbers when
+    # Docker Hub doesn't give them. Keeps them in OLLAMA_OLD_VERSION
+    # and OLLAMA_NEW_VERSION (for the release notes).
+    local remote="$1" versions old="" new="" d
+
+    versions="$(ollama_hub_versions)"
+    new="$(awk -v d="$remote" '$1 == d {print $2; exit}' <<< "$versions")"
+
+    while IFS= read -r d; do
+        [[ -n "$d" ]] || continue
+        old="$(awk -v d="$d" '$1 == d {print $2; exit}' <<< "$versions")"
+        [[ -n "$old" ]] && break
+    done < <(ollama_local_digests)
+
+    if [[ -z "$old" ]] && compose ps --status running --services 2>/dev/null | grep -qx "$OLLAMA_CONTAINER"; then
+        old="$(ollama --version 2>/dev/null | grep -oE '[0-9]+(\.[0-9]+)+' | head -n 1)"
+    fi
+
+    OLLAMA_OLD_VERSION="$old"
+    OLLAMA_NEW_VERSION="$new"
+
+    if [[ -n "$old" && -n "$new" ]]; then
+        echo "$OLLAMA_CONTAINER -- a new Ollama version is available ($old → $new)"
+    elif [[ -n "$new" ]]; then
+        echo "$OLLAMA_CONTAINER -- a new Ollama version is available ($new)"
+    else
+        echo "$OLLAMA_CONTAINER -- a new Ollama image is available"
+    fi
 }
 
 ollama_pull_model() {
@@ -8744,6 +9085,8 @@ do_remove() {
     local name="$1"
     local target="$CORE_DIR/modules/$name"
 
+    update_check_wait   # the main menu's check uses git too
+
     if [[ ! -d "$target" ]]; then
         warning "$name is not installed."
         return 1
@@ -8807,6 +9150,8 @@ do_update_one() {
     local name="$1"
     local target="$CORE_DIR/modules/$name"
 
+    update_check_wait   # the main menu's check uses git too
+
     if [[ ! -d "$target/.git" ]]; then
         warning "$name is not installed."
         return 1
@@ -8848,6 +9193,8 @@ do_update_all() {
 
     local module name updated=0
     local OLLAMA_UPDATED=0
+
+    update_check_wait   # the main menu's check uses git too
 
     for module in "${MODULES[@]}"; do
 
@@ -14097,13 +14444,754 @@ network_dispatch() {
 # Unified top-level menu and CLI entry point
 # ============================================================
 
-top_menu() {
+# ============================================================
+# Script self-update
+#
+# The script updates itself from its GitHub repository (branch
+# main), only when asked: first step of Setup > Update (also "u" in
+# the main menu). Unattended runs (systemd services/timers, "backup
+# run --quiet") never check or update.
+#
+# - If the script's folder is a git clone of the repository, it's
+#   updated with git (fast-forward only; refused on local changes).
+# - Otherwise the repository is kept in a small hidden cache
+#   ($SELF_UPDATE_CACHE). The new version is written to a temp file
+#   next to the script, checked (complete, bash -n), the old one is
+#   kept as .bak, and the new one swapped in with a single mv -- a
+#   running copy keeps reading the old file.
+# - Then AutoSleep's services are restarted (they run the script)
+#   and the script re-opens itself.
+# - No connection to GitHub: it says so and carries on.
+# ============================================================
+
+SELF_UPDATE_REPO="https://github.com/miqcasrag/azerothcore-manager.git"
+SELF_UPDATE_BRANCH="main"
+SELF_UPDATE_FILE="azerothcore-manager.sh"      # its name in the repository
+SELF_UPDATE_CACHE="$SCRIPT_DIR/.ac-update.git"
+SELF_UPDATE_TIMEOUT=60
+UPDATE_CHECK_TIMEOUT=180      # background check, per repository
+UPDATE_FETCH_TIMEOUT=300      # Setup > Update, per repository
+
+SELF_UPDATE_COMMITS=()
+SELF_UPDATE_KNOWN=1
+
+update_git() {
+    # $1 = timeout in seconds, then git's arguments, for anything that
+    # goes to GitHub (script, core, modules). Never prompts
+    # (a missing/private repository fails instead of asking for a
+    # password) and never waits longer than the timeout.
+    local secs="$1"
+    shift
+    GIT_TERMINAL_PROMPT=0 timeout "$secs" git "$@" < /dev/null
+}
+
+self_update_is_clone() {
+    # The script's own folder is a git clone of the repository.
+    local dir url
+    dir="$(dirname -- "$SCRIPT_PATH")"
+    [[ -d "$dir/.git" ]] || return 1
+    url="$(git -C "$dir" remote get-url origin 2>/dev/null)" || return 1
+    [[ "$url" == *miqcasrag/azerothcore-manager* ]] || return 1
+    git -C "$dir" ls-files --error-unmatch -- "$(basename -- "$SCRIPT_PATH")" > /dev/null 2>&1
+}
+
+self_update_gitdir() {
+    # Prints the git option that points at the repository to read:
+    # the script's own clone, or the hidden cache.
+    if self_update_is_clone; then
+        printf '%s\n' "--git-dir=$(dirname -- "$SCRIPT_PATH")/.git"
+    else
+        printf '%s\n' "--git-dir=$SELF_UPDATE_CACHE"
+    fi
+}
+
+self_update_fetch() {
+    # $1 = timeout in seconds. Brings the latest version from GitHub
+    # into origin/main. Returns 1 when it can't be reached.
+    local secs="$1" gitdir
+
+    command -v git > /dev/null 2>&1 || return 1
+
+    if ! self_update_is_clone && [[ ! -d "$SELF_UPDATE_CACHE" ]]; then
+        git init --quiet --bare "$SELF_UPDATE_CACHE" > /dev/null 2>&1 || return 1
+    fi
+
+    gitdir="$(self_update_gitdir)"
+
+    update_git "$secs" "$gitdir" fetch --quiet "$SELF_UPDATE_REPO" \
+        "+refs/heads/$SELF_UPDATE_BRANCH:refs/remotes/origin/$SELF_UPDATE_BRANCH" || return 1
+
+    # Run as root: keep the cache owned like the script, so a later
+    # run as the normal user can still update it.
+    if [[ "$EUID" -eq 0 ]] && [[ -d "$SELF_UPDATE_CACHE" ]]; then
+        chown -R --reference="$SCRIPT_PATH" "$SELF_UPDATE_CACHE" 2> /dev/null || true
+    fi
+
+    return 0
+}
+
+self_update_status() {
+    # Compares this copy with origin/main (no network). Fills
+    # SELF_UPDATE_COMMITS with the new changes ("abc1234  2026-12-16
+    # message") and SELF_UPDATE_KNOWN (0 = this copy doesn't match
+    # any published version, e.g. edited by hand).
+    # Returns 0 = update available, 1 = up to date, 2 = can't tell.
+    local gitdir ref="origin/$SELF_UPDATE_BRANCH" local_blob remote_blob
+    local line commit="" base=""
+
+    SELF_UPDATE_COMMITS=()
+    SELF_UPDATE_KNOWN=1
+
+    command -v git > /dev/null 2>&1 || return 2
+
+    gitdir="$(self_update_gitdir)"
+
+    git "$gitdir" rev-parse --verify --quiet "$ref" > /dev/null 2>&1 || return 2
+
+    if self_update_is_clone; then
+
+        mapfile -t SELF_UPDATE_COMMITS < <(
+            git "$gitdir" log --format='%h  %ad  %s' --date=short "HEAD..$ref" 2>/dev/null | strip_control
+        )
+
+        [[ "${#SELF_UPDATE_COMMITS[@]}" -gt 0 ]] && return 0
+        return 1
+    fi
+
+    remote_blob="$(git "$gitdir" rev-parse --verify --quiet "$ref:$SELF_UPDATE_FILE" 2>/dev/null)" || return 2
+    local_blob="$(git hash-object --no-filters -- "$SCRIPT_PATH" 2>/dev/null)" || return 2
+
+    [[ "$local_blob" == "$remote_blob" ]] && return 1
+
+    # Which published version is this copy? Walk the file's history
+    # (newest first) for the commit whose version matches it.
+    while IFS= read -r line; do
+        if [[ "$line" == C\ * ]]; then
+            commit="${line#C }"
+        elif [[ "$line" == :* ]]; then
+            line="${line%%$'\t'*}"
+            read -r _ _ _ line _ <<< "$line"
+            if [[ "$line" == "$local_blob" ]]; then
+                base="$commit"
+                break
+            fi
+        fi
+    done < <(git "$gitdir" log --format='C %H' --raw --no-abbrev "$ref" -- "$SELF_UPDATE_FILE" 2>/dev/null)
+
+    if [[ -n "$base" ]]; then
+        mapfile -t SELF_UPDATE_COMMITS < <(
+            git "$gitdir" log --format='%h  %ad  %s' --date=short "$base..$ref" -- "$SELF_UPDATE_FILE" 2>/dev/null | strip_control
+        )
+    else
+        SELF_UPDATE_KNOWN=0
+        mapfile -t SELF_UPDATE_COMMITS < <(
+            git "$gitdir" log -n 5 --format='%h  %ad  %s' --date=short "$ref" -- "$SELF_UPDATE_FILE" 2>/dev/null | strip_control
+        )
+    fi
+
+    return 0
+}
+
+self_update_check_file() {
+    # $1 = downloaded script: not empty, starts with the shebang, ends
+    # with the final "esac" (so it isn't cut short), no syntax errors.
+    local f="$1"
+    [[ -s "$f" ]] || return 1
+    [[ "$(head -n 1 "$f")" == "#!/usr/bin/env bash" ]] || return 1
+    [[ "$(grep -v '^[[:space:]]*$' "$f" | tail -n 1)" == "esac" ]] || return 1
+    bash -n "$f" 2> /dev/null
+}
+
+self_update_apply() {
+    # Puts origin/main in place. Returns 1 (nothing changed) on any
+    # problem.
+    local dir name gitdir tmp new
+    dir="$(dirname -- "$SCRIPT_PATH")"
+    name="$(basename -- "$SCRIPT_PATH")"
+    gitdir="$(self_update_gitdir)"
+
+    if self_update_is_clone; then
+
+        # core.fileMode=false: "chmod +x" after cloning isn't a local
+        # change; the executable bit is put back after the update.
+        if [[ -n "$(git -C "$dir" -c core.fileMode=false status --porcelain --untracked-files=no 2>/dev/null)" ]]; then
+            warning "The script's folder has local changes:"
+            echo
+            git -C "$dir" -c core.fileMode=false status --short --untracked-files=no
+            echo
+            error "Script update cancelled to avoid overwriting them."
+            return 1
+        fi
+
+        if [[ "$(git -C "$dir" symbolic-ref --short HEAD 2>/dev/null)" != "$SELF_UPDATE_BRANCH" ]]; then
+            error "The script's folder isn't on the $SELF_UPDATE_BRANCH branch -- script update cancelled."
+            return 1
+        fi
+
+        tmp="$(mktemp)" || return 1
+        if ! git "$gitdir" show "origin/$SELF_UPDATE_BRANCH:$name" > "$tmp" 2>/dev/null ||
+           ! self_update_check_file "$tmp"; then
+            rm -f "$tmp"
+            error "The new version didn't pass the checks -- script not changed."
+            return 1
+        fi
+        rm -f "$tmp"
+
+        local was_exec=0
+        [[ -x "$SCRIPT_PATH" ]] && was_exec=1
+
+        if ! git -C "$dir" -c core.fileMode=false merge --ff-only --quiet "origin/$SELF_UPDATE_BRANCH"; then
+            error "git couldn't update the script (your copy has its own commits?) -- script not changed."
+            return 1
+        fi
+
+        [[ "$was_exec" -eq 1 ]] && chmod +x "$SCRIPT_PATH" 2> /dev/null
+
+        return 0
+    fi
+
+    new="$dir/.$name.new"
+
+    if ! git "$gitdir" show "origin/$SELF_UPDATE_BRANCH:$SELF_UPDATE_FILE" > "$new" 2>/dev/null ||
+       ! self_update_check_file "$new"; then
+        rm -f "$new"
+        error "The new version didn't pass the checks -- script not changed."
+        return 1
+    fi
+
+    chmod --reference="$SCRIPT_PATH" "$new" 2> /dev/null || chmod 755 "$new"
+    if [[ "$EUID" -eq 0 ]]; then
+        chown --reference="$SCRIPT_PATH" "$new" 2> /dev/null || true
+    fi
+
+    if ! cp -p -- "$SCRIPT_PATH" "$SCRIPT_PATH.bak"; then
+        rm -f "$new"
+        error "Couldn't save the current version as $name.bak -- script not changed."
+        return 1
+    fi
+
+    if ! mv -f -- "$new" "$SCRIPT_PATH"; then
+        rm -f "$new"
+        error "Couldn't replace the script -- script not changed."
+        return 1
+    fi
+
+    info "Previous version kept as $name.bak"
+    return 0
+}
+
+self_update_restart_services() {
+    # AutoSleep's monitor and proxy run the script all the time:
+    # restart them so they use the new version.
+    local units=() unit
+
+    for unit in "$SLEEP_SERVICE_NAME" "$PROXY_SERVICE_NAME"; do
+        systemctl is-active --quiet "$unit" 2> /dev/null && units+=("$unit")
+    done
+
+    [[ "${#units[@]}" -eq 0 ]] && return 0
+
+    echo
+    if ensure_sudo_cached "Restarting AutoSleep so it uses the new script" &&
+       sudo systemctl restart "${units[@]}"; then
+        success "AutoSleep restarted."
+    else
+        warning "AutoSleep keeps using the old version until it restarts (or the computer reboots)."
+    fi
+}
+
+self_update_list_all() {
+    # "l" at the script's question: every new change.
+    local line n="${#SELF_UPDATE_COMMITS[@]}"
+
+    if [[ "$SELF_UPDATE_KNOWN" -eq 0 ]]; then
+        echo -e "${BOLD}Script -- latest changes${RESET}"
+    elif [[ "$n" -eq 1 ]]; then
+        echo -e "${BOLD}Script -- 1 new change${RESET}"
+    else
+        echo -e "${BOLD}Script -- all $n new changes${RESET}"
+    fi
+    echo "────────────────────────────────────────"
+
+    for line in "${SELF_UPDATE_COMMITS[@]}"; do
+        echo "$line"
+    done
+    echo
+}
+
+self_update_run() {
+    # Interactive, first step of update_core. $1 = where the update
+    # was asked from: "menu" (main menu "u") or "setup" (Setup >
+    # Update, or the CLI). Returns when there's nothing to do or it
+    # was skipped; on success it re-opens the script, which carries
+    # on with the update in the new version (see top_menu,
+    # setup_menu, update_core).
+    local from="$1" i shown=15 rc=0
+
+    # Only with someone at the keyboard to answer.
+    [[ -t 0 ]] || return 1
+
+    if ! command -v git > /dev/null 2>&1; then
+        warning "git is not installed -- can't check for script updates."
+        return 1
+    fi
+
+    info "Checking for script updates..."
+
+    if ! self_update_fetch "$SELF_UPDATE_TIMEOUT" > /dev/null 2>&1; then
+        warning "Couldn't check for script updates (no connection to GitHub)."
+        return 1
+    fi
+
+    self_update_status || rc=$?
+
+    case "$rc" in
+        1)
+            success "The script is up to date."
+            return 0
+            ;;
+        2)
+            warning "Couldn't read the script's latest version."
+            return 1
+            ;;
+    esac
+
+    echo
+    info "A new version of the script is available:"
+    echo
+    for ((i = 0; i < ${#SELF_UPDATE_COMMITS[@]} && i < shown; i++)); do
+        echo "    ${SELF_UPDATE_COMMITS[i]}"
+    done
+    if [[ "${#SELF_UPDATE_COMMITS[@]}" -gt "$shown" ]]; then
+        echo "    ... and $(( ${#SELF_UPDATE_COMMITS[@]} - shown )) more"
+    fi
+    echo
+
+    if [[ "$SELF_UPDATE_KNOWN" -eq 0 ]]; then
+        warning "Your copy doesn't match any published version (edited by hand?) -- the latest changes are listed."
+        info "It will be kept as $(basename -- "$SCRIPT_PATH").bak."
+        echo
+    fi
+
+    if ! update_ask "the script now" self_update_list_all; then
+        info "Script update skipped."
+        return 1
+    fi
+
+    echo
+    self_update_apply || return 1
+
+    self_update_restart_services
+
+    success "Script updated -- re-opening it..."
+    sleep 2
+
+    update_check_cleanup     # exec doesn't run the EXIT trap
+
+    # Through bash, so it works even without the executable bit.
+    exec env AC_SELF_UPDATED="$from" "${BASH:-bash}" "$SCRIPT_PATH" "${SCRIPT_ARGS[@]}"
+}
+
+# ============================================================
+# Update check (main menu) and shared update helpers
+#
+# Every time the main menu opens, a background job fetches what's
+# new for the script, AzerothCore, mod-playerbots and each installed
+# module (git fetch only), and ac-ollama's image on Docker Hub
+# (digest only): nothing is installed, the server isn't woken up. The menu shows "Updates ● checking..." and redraws
+# itself once when it's done; without a connection the line just
+# goes away. Setup > Update / "u" then lists the changes and asks
+# one by one (AzerothCore and mod-playerbots together).
+# ============================================================
+
+UPDATE_CHECK_STATE=""     # "" (not started) / checking / done
+UPDATE_CHECK_PID=""
+UPDATE_CHECK_DIR=""
+UPDATE_SUMMARY=""         # e.g. "script, AzerothCore, 2 modules"
+UPDATE_FROM=""            # "menu" while "u" runs update_core
+UPDATE_OLLAMA_REMOTE=""   # latest ac-ollama digest seen on Docker Hub
+
+# Automatic commits ("hash  date  subject", lower case): database
+# imports and CI. Left out of the short lists, marked in the full one.
+UPDATE_AUTO_RE='^[0-9a-f]+  [0-9-]+  (chore\(db\): import pending files|ci[:/( ]|chore\(ci|build\(ci)'
+
+strip_control() {
+    # Text from outside (commit messages, release notes) without
+    # control characters, so it can't send escape codes to the
+    # terminal. Keeps tabs and new lines.
+    tr -d '\000-\010\013-\037\177'
+}
+
+in_list() {
+    # $1 = value, then the list. True when the value is in it.
+    local value="$1" item
+    shift
+    for item in "$@"; do
+        [[ "$item" == "$value" ]] && return 0
+    done
+    return 1
+}
+
+join_by() {
+    # $1 = separator, then the items.
+    local sep="$1" out="" item
+    shift
+    for item in "$@"; do
+        out+="${out:+$sep}$item"
+    done
+    printf '%s\n' "$out"
+}
+
+update_label() {
+    [[ "$1" == "core" ]] && echo "AzerothCore" || echo "$1"
+}
+
+update_repos() {
+    # What can be updated, one per line: name|directory|upstream ref.
+    local module name
+
+    [[ -d "$CORE_DIR/.git" ]] || return 0
+
+    echo "core|$CORE_DIR|origin/$CORE_BRANCH"
+
+    [[ -d "$CORE_DIR/modules/mod-playerbots/.git" ]] &&
+        echo "mod-playerbots|$CORE_DIR/modules/mod-playerbots|@{u}"
+
+    for module in "${MODULES[@]}"; do
+        IFS="|" read -r name _ _ <<< "$module"
+        [[ -d "$CORE_DIR/modules/$name/.git" ]] &&
+            echo "$name|$CORE_DIR/modules/$name|@{u}"
+    done
+
+    return 0
+}
+
+update_fetch_repos() {
+    # $1 = timeout in seconds. Fetches every repository of
+    # update_repos at once (fetch only: the code isn't touched) and
+    # prints the names that couldn't be fetched.
+    local secs="$1" name dir ref i pids=() names=()
+
+    while IFS="|" read -r name dir ref; do
+        if [[ "$name" == "core" ]]; then
+            update_git "$secs" -C "$dir" fetch --quiet origin "$CORE_BRANCH" > /dev/null 2>&1 &
+        else
+            update_git "$secs" -C "$dir" fetch --quiet > /dev/null 2>&1 &
+        fi
+        pids+=("$!")
+        names+=("$name")
+    done < <(update_repos)
+
+    for i in "${!pids[@]}"; do
+        wait "${pids[i]}" || printf '%s\n' "${names[i]}"
+    done
+}
+
+update_show_changes() {
+    # $1 = title, $2 = repository, $3 = upstream ref. Lists the new
+    # commits (newest first, up to 10), leaving out merges and the
+    # automatic ones (database imports, CI).
+    local title="$1" dir="$2" ref="$3" lines=() i max=10 n
+
+    mapfile -t lines < <(
+        git -C "$dir" log --no-merges --format='%h  %ad  %s' --date=short "HEAD..$ref" 2>/dev/null |
+            strip_control |
+            grep -viE "$UPDATE_AUTO_RE" |
+            sed 's/ (#[0-9]*)$//'
+    )
+
+    n="${#lines[@]}"
+
+    if [[ "$n" -eq 0 ]]; then
+        echo "$title -- maintenance changes only (database imports, CI)"
+        return 0
+    fi
+
+    if [[ "$n" -eq 1 ]]; then
+        echo "$title -- 1 new change:"
+    else
+        echo "$title -- $n new changes:"
+    fi
+
+    for ((i = 0; i < n && i < max; i++)); do
+        echo "    ${lines[i]}"
+    done
+
+    [[ "$n" -gt "$max" ]] && echo "    ... and $((n - max)) more"
+
+    return 0
+}
+
+update_pager() {
+    # Shows stdin with less (q goes back), or just prints it.
+    if [[ -t 1 ]] && command -v less > /dev/null 2>&1; then
+        { cat; echo "(q to go back)"; } | less -R
+    else
+        cat
+    fi
+}
+
+update_list_all() {
+    # $1 = title, $2 = repository, $3 = upstream ref. Every new commit
+    # (no merges), the automatic ones marked.
+    local title="$1" dir="$2" ref="$3" line lines=() n
+
+    mapfile -t lines < <(
+        git -C "$dir" log --no-merges --format='%h  %ad  %s' --date=short "HEAD..$ref" 2>/dev/null |
+            strip_control |
+            sed 's/ (#[0-9]*)$//'
+    )
+    n="${#lines[@]}"
+
+    if [[ "$n" -eq 1 ]]; then
+        echo -e "${BOLD}$title -- 1 new change${RESET}"
+    else
+        echo -e "${BOLD}$title -- all $n new changes${RESET}"
+    fi
+    echo "────────────────────────────────────────"
+
+    for line in "${lines[@]}"; do
+        if [[ "${line,,}" =~ $UPDATE_AUTO_RE ]]; then
+            echo -e "$line  ${DIM}(automatic)${RESET}"
+        else
+            echo "$line"
+        fi
+    done
+    echo
+}
+
+update_list_core_pb() {
+    # $1 = new core commits, $2 = new mod-playerbots commits.
+    [[ "$1" -gt 0 ]] &&
+        update_list_all "AzerothCore ($CORE_BRANCH branch)" "$CORE_DIR" "origin/$CORE_BRANCH"
+    [[ "$2" -gt 0 ]] &&
+        update_list_all "mod-playerbots" "$CORE_DIR/modules/mod-playerbots" "@{u}"
+    return 0
+}
+
+update_ask() {
+    # $1 = what ("Update $1?"), then optionally a command that prints
+    # every change: then "l" shows them (and asks again).
+    # Returns 0 = yes (Enter too), 1 = no, 2 = no answer (input ended).
+    local what="$1" answer prompt
+    shift
+
+    if [[ "$#" -gt 0 ]]; then
+        prompt="Update $what? [Y/n, l = list all changes] "
+    else
+        prompt="Update $what? [Y/n] "
+    fi
 
     while true; do
+        read -r -p "$prompt" answer || return 2
+        if [[ "$#" -gt 0 && "$answer" =~ ^[Ll]$ ]]; then
+            local list
+            if list="$("$@")"; then
+                printf '%s\n' "$list" | update_pager
+            else
+                printf '%s\n' "$list"     # e.g. "Couldn't get ..."
+            fi
+            continue
+        fi
+        [[ -z "$answer" || "$answer" =~ ^[Yy] ]] && return 0
+        return 1
+    done
+}
+
+update_check_collect() {
+    # $1 = fetch (go to GitHub first) or local (what's already
+    # fetched). Prints name|new commits, "?" when unknown, for the
+    # script and update_repos.
+    local mode="$1" failed=() name dir ref n rc=0 spid=""
+
+    if [[ "$mode" == "fetch" ]]; then
+        self_update_fetch "$SELF_UPDATE_TIMEOUT" > /dev/null 2>&1 &
+        spid="$!"
+        mapfile -t failed < <(update_fetch_repos "$UPDATE_CHECK_TIMEOUT")
+        wait "$spid" || failed+=("script")
+    fi
+
+    if in_list "script" "${failed[@]}"; then
+        echo "script|?"
+    else
+        self_update_status > /dev/null 2>&1 || rc=$?
+        case "$rc" in
+            0) echo "script|${#SELF_UPDATE_COMMITS[@]}" ;;
+            1) echo "script|0" ;;
+            *) echo "script|?" ;;
+        esac
+    fi
+
+    while IFS="|" read -r name dir ref; do
+        if in_list "$name" "${failed[@]}"; then
+            echo "$name|?"
+            continue
+        fi
+        n="$(git -C "$dir" rev-list --count "HEAD..$ref" 2>/dev/null)"
+        echo "$name|${n:-?}"
+    done < <(update_repos)
+
+    # ac-ollama: name|0 or 1|latest digest on Docker Hub (kept, so
+    # "local" can tell without the network).
+    if ollama_container_configured; then
+        local remote locals
+        if [[ "$mode" == "fetch" ]]; then
+            remote="$(ollama_remote_digest)"
+        else
+            remote="$UPDATE_OLLAMA_REMOTE"
+        fi
+        locals="$(ollama_local_digests)"
+        if [[ -z "$remote" || -z "$locals" ]]; then
+            echo "$OLLAMA_CONTAINER|?"
+        elif grep -qxF "$remote" <<< "$locals"; then
+            echo "$OLLAMA_CONTAINER|0|$remote"
+        else
+            echo "$OLLAMA_CONTAINER|1|$remote"
+        fi
+    fi
+}
+
+update_summary() {
+    # $1 = update_check_collect's lines -> "script, AzerothCore,
+    # mod-playerbots, 2 modules" (only what has news), or nothing.
+    local name n parts=() modules=0 ollama=0
+
+    while IFS="|" read -r name n _; do
+        [[ "$n" =~ ^[0-9]+$ ]] && [[ "$n" -gt 0 ]] || continue
+        case "$name" in
+            script)              parts+=("script") ;;
+            core)                parts+=("AzerothCore") ;;
+            mod-playerbots)      parts+=("mod-playerbots") ;;
+            "$OLLAMA_CONTAINER") ollama=1 ;;
+            *)                   modules=$((modules + 1)) ;;
+        esac
+    done <<< "$1"
+
+    if [[ "$modules" -eq 1 ]]; then
+        parts+=("1 module")
+    elif [[ "$modules" -gt 1 ]]; then
+        parts+=("$modules modules")
+    fi
+
+    [[ "$ollama" -eq 1 ]] && parts+=("$OLLAMA_CONTAINER")
+
+    [[ "${#parts[@]}" -gt 0 ]] && join_by ", " "${parts[@]}"
+    return 0
+}
+
+update_check_start() {
+    # Main menu, interactive only: start the background check.
+    [[ -t 0 && -t 1 ]] || return 0
+    command -v git > /dev/null 2>&1 || return 0
+
+    # Run with sudo on a normal user's install: don't check, git would
+    # leave root-owned files in their folders.
+    if [[ "$EUID" -eq 0 ]] && [[ "$(stat -c %u "$SCRIPT_PATH" 2>/dev/null)" != "0" ]]; then
+        return 0
+    fi
+
+    UPDATE_CHECK_DIR="$(mktemp -d 2> /dev/null)" || return 0
+    trap 'update_check_cleanup' EXIT
+
+    (
+        update_check_collect fetch > "$UPDATE_CHECK_DIR/result.tmp" 2> /dev/null
+        mv -f "$UPDATE_CHECK_DIR/result.tmp" "$UPDATE_CHECK_DIR/result" 2> /dev/null
+    ) < /dev/null > /dev/null 2>&1 &
+
+    UPDATE_CHECK_PID="$!"
+    UPDATE_CHECK_STATE="checking"
+}
+
+update_check_cleanup() {
+    # Leaving (or re-opening the script): drop the check's temp folder.
+    [[ -n "$UPDATE_CHECK_DIR" ]] && rm -rf "$UPDATE_CHECK_DIR"
+    UPDATE_CHECK_DIR=""
+}
+
+update_check_poll() {
+    # True (once) when the background check has just finished: its
+    # result is now in UPDATE_SUMMARY.
+    [[ "$UPDATE_CHECK_STATE" == "checking" ]] || return 1
+
+    if [[ -f "$UPDATE_CHECK_DIR/result" ]]; then
+        UPDATE_SUMMARY="$(update_summary "$(cat "$UPDATE_CHECK_DIR/result" 2> /dev/null)")"
+        UPDATE_OLLAMA_REMOTE="$(sed -n "s/^$OLLAMA_CONTAINER|[0-9]*|//p" "$UPDATE_CHECK_DIR/result" 2> /dev/null)"
+    elif kill -0 "$UPDATE_CHECK_PID" 2> /dev/null; then
+        return 1
+    else
+        UPDATE_SUMMARY=""      # ended without a result
+    fi
+
+    update_check_cleanup
+    UPDATE_CHECK_STATE="done"
+    return 0
+}
+
+update_check_wait() {
+    # Before anything that uses git on the same repositories (update,
+    # module install/remove, uninstall): let the background check end.
+    [[ "$UPDATE_CHECK_STATE" == "checking" ]] || return 0
+    kill -0 "$UPDATE_CHECK_PID" 2> /dev/null || return 0
+
+    info "Waiting for the update check to finish..."
+    while kill -0 "$UPDATE_CHECK_PID" 2> /dev/null; do
+        sleep 0.2
+    done
+}
+
+update_check_refresh() {
+    # Back in the main menu after something that may have updated:
+    # work the line out again from what's already fetched (no
+    # network). A check still running brings its own result.
+    command -v git > /dev/null 2>&1 || return 0
+
+    if [[ "$UPDATE_CHECK_STATE" == "checking" ]]; then
+        kill -0 "$UPDATE_CHECK_PID" 2> /dev/null && return 0
+        update_check_cleanup
+    fi
+
+    UPDATE_CHECK_STATE="done"
+    UPDATE_SUMMARY="$(update_summary "$(update_check_collect local)")"
+}
+
+top_menu() {
+
+    local just_updated=0 choice rc redraw
+
+    # Re-opened after the script updated itself during an update:
+    # carry on with it where it was asked from.
+    case "${AC_SELF_UPDATED:-}" in
+        menu)
+            UPDATE_FROM=menu
+            update_core
+            UPDATE_FROM=""
+            update_check_refresh
+            [[ -z "$UPDATE_SUMMARY" ]] && just_updated=1
+            ;;
+        setup)
+            setup_menu
+            update_check_refresh
+            ;;
+        *)
+            update_check_start
+            ;;
+    esac
+
+    while true; do
+
+        update_check_poll
 
         header "AzerothCore Manager"
 
         print_server_status
+
+        if [[ "$UPDATE_CHECK_STATE" == "checking" ]]; then
+            echo -e "Updates     ${DIM}● checking...${RESET}"
+        elif [[ -n "$UPDATE_SUMMARY" ]]; then
+            echo -e "Updates     ${YELLOW}● $UPDATE_SUMMARY${RESET}"
+        elif [[ "$just_updated" -eq 1 ]]; then
+            echo -e "Updates     ${GREEN}● all up to date${RESET}"
+        fi
 
         echo
         echo "  1  Server"
@@ -14116,20 +15204,64 @@ top_menu() {
         echo "  6  Network"
         echo
         echo "  7  Setup"
+        if [[ -n "$UPDATE_SUMMARY" ]]; then
+            echo
+            echo "  u  Update"
+        fi
         echo
         echo "  0  Exit"
         echo
 
-        read -r -p "Select: " choice || exit 0
+        choice=""
+
+        if [[ "$UPDATE_CHECK_STATE" == "checking" ]]; then
+            # Wait for the choice, but redraw once when the check
+            # finishes (anything typed meanwhile is kept).
+            printf 'Select: '
+            redraw=0
+            while true; do
+                read -r -t 1 choice
+                rc=$?
+                [[ "$rc" -eq 0 ]] && break
+                [[ "$rc" -gt 128 ]] || exit 0
+                if update_check_poll; then
+                    redraw=1
+                    break
+                fi
+            done
+            [[ "$redraw" -eq 1 ]] && continue
+        else
+            read -r -p "Select: " choice || exit 0
+        fi
+
+        just_updated=0
 
         case "$choice" in
+            u|U)
+                if [[ -n "$UPDATE_SUMMARY" ]]; then
+                    UPDATE_FROM=menu
+                    update_core
+                    UPDATE_FROM=""
+                    update_check_refresh
+                    [[ -z "$UPDATE_SUMMARY" ]] && just_updated=1
+                else
+                    error "Invalid selection."
+                    sleep 1
+                fi
+                ;;
             1) main_menu ;;
-            2) modules_menu ;;
+            2)
+                modules_menu
+                update_check_refresh
+                ;;
             3) sleep_menu ;;
             4) backup_menu ;;
             5) account_menu ;;
             6) network_menu ;;
-            7) setup_menu ;;
+            7)
+                setup_menu
+                update_check_refresh
+                ;;
             0)
                 clear_screen
                 exit 0
