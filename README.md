@@ -77,8 +77,8 @@ detected addresses (LAN, Tailscale, Internet) or typing your own.
   one (`l` lists every change, or Ollama's release notes), keeping
   your settings. Everything accepted is built once at the end
   (`ac-ollama` needs no build). The main menu checks for updates
-  every time it opens (in the background) and offers them with `u`;
-  without a connection the check is skipped.
+  every time it opens (in the background) and shows what's new, also
+  in Setup; without a connection the check is skipped.
 - **Rebuild** — recompile the server.
 - **Uninstall** — full removal, Docker images included; offers a final backup first.
 

@@ -2743,7 +2743,7 @@ update_core() {
         unset AC_SELF_UPDATED
         success "Script updated."
     else
-        self_update_run "${UPDATE_FROM:-setup}"
+        self_update_run
     fi
     echo
 
@@ -6166,11 +6166,22 @@ manager_dispatch() {
 
 setup_menu() {
 
+    local choice rc just_updated=0 had_updates
+
     # Re-opened after the script updated itself from Setup > Update:
     # carry on with the update.
-    [[ "${AC_SELF_UPDATED:-}" == "setup" ]] && update_core
+    if [[ -n "${AC_SELF_UPDATED:-}" ]]; then
+        update_core
+        update_check_refresh
+        [[ -z "$UPDATE_SUMMARY" ]] && just_updated=1
+    fi
+
+    # Opened straight from the command line: start the check here.
+    [[ -z "$UPDATE_CHECK_STATE" ]] && update_check_start
 
     while true; do
+
+        update_check_poll
 
         header "AzerothCore Setup"
 
@@ -6180,6 +6191,8 @@ setup_menu() {
         else
             echo -e "Status   ${DIM}○ not installed${RESET}"
         fi
+
+        update_status_line "Updates  " "$just_updated"
 
         echo
         echo "  1  Rebuild"
@@ -6192,14 +6205,31 @@ setup_menu() {
         echo "  0  Back"
         echo
 
-        read -r -p "Select: " choice || exit 0
+        menu_read
+        rc=$?
+        [[ "$rc" -eq 1 ]] && exit 0
+        [[ "$rc" -eq 2 ]] && continue
+        choice="$MENU_CHOICE"
+
+        just_updated=0
+        had_updates="$UPDATE_SUMMARY"
 
         case "$choice" in
 
             1) rebuild_server ;;
-            2) update_core ;;
-            3) install_server ;;
-            4) uninstall_server ;;
+            2)
+                update_core
+                update_check_refresh
+                [[ -n "$had_updates" && -z "$UPDATE_SUMMARY" ]] && just_updated=1
+                ;;
+            3)
+                install_server
+                update_check_refresh
+                ;;
+            4)
+                uninstall_server
+                update_check_refresh
+                ;;
 
             0)
                 return
@@ -14448,8 +14478,8 @@ network_dispatch() {
 # Script self-update
 #
 # The script updates itself from its GitHub repository (branch
-# main), only when asked: first step of Setup > Update (also "u" in
-# the main menu). Unattended runs (systemd services/timers, "backup
+# main), only when asked: first step of Setup > Update. Unattended
+# runs (systemd services/timers, "backup
 # run --quiet") never check or update.
 #
 # - If the script's folder is a git clone of the repository, it's
@@ -14720,13 +14750,12 @@ self_update_list_all() {
 }
 
 self_update_run() {
-    # Interactive, first step of update_core. $1 = where the update
-    # was asked from: "menu" (main menu "u") or "setup" (Setup >
-    # Update, or the CLI). Returns when there's nothing to do or it
-    # was skipped; on success it re-opens the script, which carries
-    # on with the update in the new version (see top_menu,
-    # setup_menu, update_core).
-    local from="$1" i shown=15 rc=0
+    # Interactive, first step of update_core (Setup > Update, or the
+    # CLI). Returns when there's nothing to do or it was skipped; on
+    # success it re-opens the script, which carries on with the
+    # update in the new version (see top_menu, setup_menu,
+    # update_core).
+    local i shown=15 rc=0
 
     # Only with someone at the keyboard to answer.
     [[ -t 0 ]] || return 1
@@ -14789,18 +14818,19 @@ self_update_run() {
     update_check_cleanup     # exec doesn't run the EXIT trap
 
     # Through bash, so it works even without the executable bit.
-    exec env AC_SELF_UPDATED="$from" "${BASH:-bash}" "$SCRIPT_PATH" "${SCRIPT_ARGS[@]}"
+    exec env AC_SELF_UPDATED=1 "${BASH:-bash}" "$SCRIPT_PATH" "${SCRIPT_ARGS[@]}"
 }
 
 # ============================================================
-# Update check (main menu) and shared update helpers
+# Update check (main and Setup menus) and shared update helpers
 #
 # Every time the main menu opens, a background job fetches what's
 # new for the script, AzerothCore, mod-playerbots and each installed
 # module (git fetch only), and ac-ollama's image on Docker Hub
-# (digest only): nothing is installed, the server isn't woken up. The menu shows "Updates ● checking..." and redraws
-# itself once when it's done; without a connection the line just
-# goes away. Setup > Update / "u" then lists the changes and asks
+# (digest only): nothing is installed, the server isn't woken up.
+# The main and Setup menus show "Updates ● checking..." and redraw
+# themselves once when it's done; without a connection the line
+# just goes away. Setup > Update then lists the changes and asks
 # one by one (AzerothCore and mod-playerbots together).
 # ============================================================
 
@@ -14808,7 +14838,6 @@ UPDATE_CHECK_STATE=""     # "" (not started) / checking / done
 UPDATE_CHECK_PID=""
 UPDATE_CHECK_DIR=""
 UPDATE_SUMMARY=""         # e.g. "script, AzerothCore, 2 modules"
-UPDATE_FROM=""            # "menu" while "u" runs update_core
 UPDATE_OLLAMA_REMOTE=""   # latest ac-ollama digest seen on Docker Hub
 
 # Automatic commits ("hash  date  subject", lower case): database
@@ -15139,6 +15168,41 @@ update_check_wait() {
     done
 }
 
+menu_read() {
+    # Reads the menu choice into MENU_CHOICE. While the update check
+    # runs, waits in 1-second steps and returns 2 when it has just
+    # finished (redraw; anything typed is kept). 1 = input ended.
+    local rc
+
+    MENU_CHOICE=""
+
+    if [[ "$UPDATE_CHECK_STATE" == "checking" ]]; then
+        printf 'Select: '
+        while true; do
+            read -r -t 1 MENU_CHOICE
+            rc=$?
+            [[ "$rc" -eq 0 ]] && return 0
+            [[ "$rc" -gt 128 ]] || return 1
+            update_check_poll && return 2
+        done
+    fi
+
+    read -r -p "Select: " MENU_CHOICE || return 1
+}
+
+update_status_line() {
+    # The "Updates" line of the main and Setup menus. $1 = label
+    # padded to the menu's width, $2 = 1 to say "all up to date".
+    if [[ "$UPDATE_CHECK_STATE" == "checking" ]]; then
+        echo -e "$1${DIM}● checking...${RESET}"
+    elif [[ -n "$UPDATE_SUMMARY" ]]; then
+        echo -e "$1${YELLOW}● $UPDATE_SUMMARY${RESET}"
+    elif [[ "${2:-0}" -eq 1 ]]; then
+        echo -e "$1${GREEN}● all up to date${RESET}"
+    fi
+    return 0
+}
+
 update_check_refresh() {
     # Back in the main menu after something that may have updated:
     # work the line out again from what's already fetched (no
@@ -15156,26 +15220,16 @@ update_check_refresh() {
 
 top_menu() {
 
-    local just_updated=0 choice rc redraw
+    local choice rc
 
-    # Re-opened after the script updated itself during an update:
-    # carry on with it where it was asked from.
-    case "${AC_SELF_UPDATED:-}" in
-        menu)
-            UPDATE_FROM=menu
-            update_core
-            UPDATE_FROM=""
-            update_check_refresh
-            [[ -z "$UPDATE_SUMMARY" ]] && just_updated=1
-            ;;
-        setup)
-            setup_menu
-            update_check_refresh
-            ;;
-        *)
-            update_check_start
-            ;;
-    esac
+    # Re-opened after the script updated itself during Setup > Update:
+    # carry on there. Otherwise start the background update check.
+    if [[ -n "${AC_SELF_UPDATED:-}" ]]; then
+        setup_menu
+        update_check_refresh
+    else
+        update_check_start
+    fi
 
     while true; do
 
@@ -15185,13 +15239,7 @@ top_menu() {
 
         print_server_status
 
-        if [[ "$UPDATE_CHECK_STATE" == "checking" ]]; then
-            echo -e "Updates     ${DIM}● checking...${RESET}"
-        elif [[ -n "$UPDATE_SUMMARY" ]]; then
-            echo -e "Updates     ${YELLOW}● $UPDATE_SUMMARY${RESET}"
-        elif [[ "$just_updated" -eq 1 ]]; then
-            echo -e "Updates     ${GREEN}● all up to date${RESET}"
-        fi
+        update_status_line "Updates     "
 
         echo
         echo "  1  Server"
@@ -15204,51 +15252,17 @@ top_menu() {
         echo "  6  Network"
         echo
         echo "  7  Setup"
-        if [[ -n "$UPDATE_SUMMARY" ]]; then
-            echo
-            echo "  u  Update"
-        fi
         echo
         echo "  0  Exit"
         echo
 
-        choice=""
-
-        if [[ "$UPDATE_CHECK_STATE" == "checking" ]]; then
-            # Wait for the choice, but redraw once when the check
-            # finishes (anything typed meanwhile is kept).
-            printf 'Select: '
-            redraw=0
-            while true; do
-                read -r -t 1 choice
-                rc=$?
-                [[ "$rc" -eq 0 ]] && break
-                [[ "$rc" -gt 128 ]] || exit 0
-                if update_check_poll; then
-                    redraw=1
-                    break
-                fi
-            done
-            [[ "$redraw" -eq 1 ]] && continue
-        else
-            read -r -p "Select: " choice || exit 0
-        fi
-
-        just_updated=0
+        menu_read
+        rc=$?
+        [[ "$rc" -eq 1 ]] && exit 0
+        [[ "$rc" -eq 2 ]] && continue
+        choice="$MENU_CHOICE"
 
         case "$choice" in
-            u|U)
-                if [[ -n "$UPDATE_SUMMARY" ]]; then
-                    UPDATE_FROM=menu
-                    update_core
-                    UPDATE_FROM=""
-                    update_check_refresh
-                    [[ -z "$UPDATE_SUMMARY" ]] && just_updated=1
-                else
-                    error "Invalid selection."
-                    sleep 1
-                fi
-                ;;
             1) main_menu ;;
             2)
                 modules_menu
