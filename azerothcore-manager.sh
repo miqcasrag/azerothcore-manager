@@ -10985,6 +10985,14 @@ CHECK_INTERVAL=60         # how often the monitor checks (seconds)
 # to sleep if nobody actually connects.
 MAX_SLEEP_HOURS=7.5       # force a wake after this long asleep, even with no players
 
+# When a player wakes the server, ac-worldserver is unpaused first and
+# ac-authserver this many seconds later: the login waits a little, so
+# the world server is ready when the client goes for the realm (else
+# it can show the realm list and need a few "Accept"). 0 = both at
+# once. Kept short: the client gives up on a login that takes too long.
+LOGIN_WAIT=10
+LOGIN_WAIT_MAX=25
+
 PROXY_LISTEN_PORT=3724    # the port players actually connect to
 PROXY_TARGET_PORT=3725    # internal port ac-authserver moves to, to make room for the proxy
 
@@ -11262,6 +11270,7 @@ sleep_save_config() {
 IDLE_TIMEOUT=$IDLE_TIMEOUT
 CHECK_INTERVAL=$CHECK_INTERVAL
 MAX_SLEEP_HOURS=$MAX_SLEEP_HOURS
+LOGIN_WAIT=$LOGIN_WAIT
 PROXY_LISTEN_PORT=$PROXY_LISTEN_PORT
 PROXY_TARGET_PORT=$PROXY_TARGET_PORT
 EOF
@@ -11448,11 +11457,32 @@ sleep_thaw_extras() {
 
 thaw_servers() {
 
-    local reason="${1:-Player connecting}"
+    # $1 = reason, $2 = "login" when a player is waiting to log in:
+    # then ac-worldserver wakes LOGIN_WAIT seconds before
+    # ac-authserver (see LOGIN_WAIT).
+    local reason="${1:-Player connecting}" mode="${2:-}" wait="$LOGIN_WAIT"
+
+    [[ "$wait" =~ ^[0-9]+$ ]] || wait=0
+    [[ "$wait" -gt "$LOGIN_WAIT_MAX" ]] && wait="$LOGIN_WAIT_MAX"
 
     sleep_log_message "${reason} - thawing server..."
 
-    if compose unpause ac-worldserver ac-authserver 2>/dev/null; then
+    if [[ "$mode" == "login" && "$wait" -gt 0 ]]; then
+
+        compose unpause ac-worldserver 2>/dev/null ||
+            sleep_log_message "Failed to unpause ac-worldserver."
+        sleep_thaw_extras
+
+        sleep_log_message "Login waits ${wait}s so ac-worldserver is ready first..."
+        sleep "$wait"
+
+        if compose unpause ac-authserver 2>/dev/null; then
+            sleep_log_message "Server thawed."
+        else
+            sleep_log_message "Failed to unpause ac-authserver."
+        fi
+
+    elif compose unpause ac-worldserver ac-authserver 2>/dev/null; then
         sleep_thaw_extras
         sleep_log_message "Server thawed."
     else
@@ -11530,7 +11560,7 @@ cmd_monitor() {
                 last_state_check="$now"
 
                 if [[ "$state" == "paused" ]]; then
-                    thaw_servers "Player connecting"
+                    thaw_servers "Player connecting" login
                     state=""
                 fi
 
@@ -11654,6 +11684,7 @@ sleep_cmd_enable() {
     info "Idle timeout       : ${IDLE_TIMEOUT}s"
     info "Check every        : ${CHECK_INTERVAL}s"
     info "Max sleep duration : ${MAX_SLEEP_HOURS}h (scheduled wake even with no players)"
+    info "Login wait         : ${LOGIN_WAIT}s (world server wakes first)"
     info "Player detection   : DB query (acore_characters.characters.online) + proxy port"
     info "Player connects to : ${PROXY_LISTEN_PORT} (proxy, instant wake)"
     echo
@@ -11898,6 +11929,7 @@ sleep_cmd_status() {
     info "Idle timeout       : ${IDLE_TIMEOUT}s"
     info "Check every        : ${CHECK_INTERVAL}s"
     info "Max sleep duration : ${MAX_SLEEP_HOURS}h"
+    info "Login wait         : ${LOGIN_WAIT}s (world server wakes first)"
     info "Player detection   : DB query + proxy port"
     info "Players connect on : ${PROXY_LISTEN_PORT}"
     info "ac-authserver on   : ${PROXY_TARGET_PORT} (internal)"
@@ -11936,21 +11968,30 @@ sleep_cmd_configure() {
     info "Current idle timeout       : ${IDLE_TIMEOUT}s"
     info "Current check every        : ${CHECK_INTERVAL}s"
     info "Current max sleep duration : ${MAX_SLEEP_HOURS}h (forces a wake even with no players)"
+    info "Current login wait         : ${LOGIN_WAIT}s (world server wakes first)"
     info "Current player-facing port : ${PROXY_LISTEN_PORT}"
     info "Current ac-authserver port : ${PROXY_TARGET_PORT} (internal)"
     echo
 
-    local new_timeout new_interval new_max_sleep new_listen new_target
+    local new_timeout new_interval new_max_sleep new_login_wait new_listen new_target
 
     read -r -p "New idle timeout in seconds [$IDLE_TIMEOUT]: " new_timeout
     read -r -p "New check interval in seconds [$CHECK_INTERVAL]: " new_interval
     read -r -p "New max sleep duration in hours [$MAX_SLEEP_HOURS]: " new_max_sleep
+    read -r -p "New login wait in seconds (0-$LOGIN_WAIT_MAX) [$LOGIN_WAIT]: " new_login_wait
     read -r -p "New player-facing (proxy) port [$PROXY_LISTEN_PORT]: " new_listen
     read -r -p "New internal ac-authserver port [$PROXY_TARGET_PORT]: " new_target
 
     [[ -n "$new_timeout" ]] && IDLE_TIMEOUT="$new_timeout"
     [[ -n "$new_interval" ]] && CHECK_INTERVAL="$new_interval"
     [[ -n "$new_max_sleep" ]] && MAX_SLEEP_HOURS="$new_max_sleep"
+    if [[ -n "$new_login_wait" ]]; then
+        if [[ "$new_login_wait" =~ ^[0-9]+$ ]] && [[ "$new_login_wait" -le "$LOGIN_WAIT_MAX" ]]; then
+            LOGIN_WAIT="$((10#$new_login_wait))"
+        else
+            warning "Login wait must be 0-$LOGIN_WAIT_MAX seconds: kept at ${LOGIN_WAIT}s."
+        fi
+    fi
     [[ -n "$new_listen" ]] && PROXY_LISTEN_PORT="$new_listen"
     [[ -n "$new_target" ]] && PROXY_TARGET_PORT="$new_target"
 

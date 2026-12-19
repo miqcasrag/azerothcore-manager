@@ -53,7 +53,9 @@ deleted and recreated. LLM bot chat runs Ollama in its own container
 
 ### 3. AutoSleep
 Pauses the server when nobody is playing and wakes it up within a few
-seconds when someone connects.
+seconds when someone connects. The world server wakes first and the
+login waits a few seconds for it (10 by default, set in Configure), so
+you go straight to your characters.
 
 ### 4. AutoBackup
 Scheduled backups (default every 4 hours, last 30 kept) with optional
