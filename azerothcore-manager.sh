@@ -11462,7 +11462,7 @@ thaw_servers() {
     # ac-authserver (see LOGIN_WAIT).
     local reason="${1:-Player connecting}" mode="${2:-}" wait="$LOGIN_WAIT"
 
-    [[ "$wait" =~ ^[0-9]+$ ]] || wait=0
+    [[ "$wait" =~ ^[0-9]{1,3}$ ]] && wait=$((10#$wait)) || wait=0
     [[ "$wait" -gt "$LOGIN_WAIT_MAX" ]] && wait="$LOGIN_WAIT_MAX"
 
     sleep_log_message "${reason} - thawing server..."
@@ -11986,7 +11986,7 @@ sleep_cmd_configure() {
     [[ -n "$new_interval" ]] && CHECK_INTERVAL="$new_interval"
     [[ -n "$new_max_sleep" ]] && MAX_SLEEP_HOURS="$new_max_sleep"
     if [[ -n "$new_login_wait" ]]; then
-        if [[ "$new_login_wait" =~ ^[0-9]+$ ]] && [[ "$new_login_wait" -le "$LOGIN_WAIT_MAX" ]]; then
+        if [[ "$new_login_wait" =~ ^[0-9]{1,3}$ ]] && (( 10#$new_login_wait <= LOGIN_WAIT_MAX )); then
             LOGIN_WAIT="$((10#$new_login_wait))"
         else
             warning "Login wait must be 0-$LOGIN_WAIT_MAX seconds: kept at ${LOGIN_WAIT}s."
