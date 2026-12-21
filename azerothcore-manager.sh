@@ -5961,13 +5961,15 @@ realm_menu() {
 
 print_server_status() {
 
+    local running
+
     if [[ -d "$CORE_DIR" ]] &&
        [[ -f "$CORE_DIR/docker-compose.yml" ]]; then
 
-        if compose ps \
-            --status running \
-            --services 2>/dev/null |
-            grep -qx "ac-worldserver"; then
+        # One question to Docker Compose for both lines.
+        running="$(compose ps --status running --services 2>/dev/null)"
+
+        if grep -qx "ac-worldserver" <<< "$running"; then
 
             echo -e "Server      ${GREEN}● ONLINE${RESET}"
 
@@ -5981,10 +5983,7 @@ print_server_status() {
 
         fi
 
-        if compose ps \
-            --status running \
-            --services 2>/dev/null |
-            grep -qx "ac-database"; then
+        if grep -qx "ac-database" <<< "$running"; then
 
             echo -e "Database    ${GREEN}● ONLINE${RESET}"
 
@@ -9886,6 +9885,7 @@ playerbots_delete_bots() {
         sleep 5
     fi
 
+    db_password || true   # once, here: the counts run in $(...)
     counts="$(playerbots_bot_counts)"
     if [[ -n "$counts" ]]; then
         read -r before_acc before_chars <<< "$counts"
@@ -11118,6 +11118,38 @@ ensure_proxy_dependencies() {
 # there's no need to "docker exec printenv" every single cycle.
 CACHED_DB_PASSWORD=""
 
+MONITOR_DB_ID=""
+
+PLAYERS_ONLINE_COUNT=""
+
+players_online_query() {
+    # $1 = DB root password. Puts the characters online in
+    # PLAYERS_ONLINE_COUNT (empty on failure). Asks the ac-database
+    # container directly (docker exec on its ID, kept in
+    # MONITOR_DB_ID: lighter than docker compose every minute); if
+    # that fails (e.g. the container was recreated), looks it up
+    # again with compose. Called directly, not in $(...), so the ID
+    # is kept between checks.
+    local password="$1" sql
+    sql="SELECT COUNT(*) FROM acore_characters.characters WHERE online = 1;"
+
+    PLAYERS_ONLINE_COUNT=""
+
+    if [[ -n "$MONITOR_DB_ID" ]]; then
+        PLAYERS_ONLINE_COUNT="$(docker exec "$MONITOR_DB_ID" mysql -uroot -p"$password" -N -B -e "$sql" 2>/dev/null)"
+        [[ "$PLAYERS_ONLINE_COUNT" =~ ^[0-9]+$ ]] && return 0
+    fi
+
+    MONITOR_DB_ID="$(compose ps -q ac-database 2>/dev/null | head -n 1)"
+    if [[ -z "$MONITOR_DB_ID" ]]; then
+        PLAYERS_ONLINE_COUNT=""
+        return 1
+    fi
+
+    PLAYERS_ONLINE_COUNT="$(docker exec "$MONITOR_DB_ID" mysql -uroot -p"$password" -N -B -e "$sql" 2>/dev/null)"
+    [[ "$PLAYERS_ONLINE_COUNT" =~ ^[0-9]+$ ]]
+}
+
 players_online() {
 
     # Sidesteps all Docker networking ambiguity (userland-proxy vs
@@ -11126,48 +11158,32 @@ players_online() {
     # currently flagged online -- the same signal AzerothCore
     # itself relies on, updated the moment a character enters or
     # leaves the world.
-
-    local count
+    #
+    # Puts the count in PLAYERS_ONLINE_COUNT, or -1 when it can't be
+    # read. Called directly (not in $(...)) so the cached password
+    # and container ID are kept between checks.
 
     if [[ -z "$CACHED_DB_PASSWORD" ]]; then
         CACHED_DB_PASSWORD="$(get_db_password)"
     fi
 
     if [[ -z "$CACHED_DB_PASSWORD" ]]; then
-        echo "-1"
+        PLAYERS_ONLINE_COUNT="-1"
         return
     fi
 
-    count="$(
-        compose exec -T ac-database \
-            mysql -uroot -p"$CACHED_DB_PASSWORD" -N -B \
-            -e "SELECT COUNT(*) FROM acore_characters.characters WHERE online = 1;" \
-            2>/dev/null
-    )"
+    players_online_query "$CACHED_DB_PASSWORD" && return
 
-    if [[ ! "$count" =~ ^[0-9]+$ ]]; then
+    # Could be a stale cached password (e.g. ac-database got
+    # recreated) -- refresh once and retry before giving up.
+    CACHED_DB_PASSWORD="$(get_db_password)"
 
-        # Could be a stale cached password (e.g. ac-database got
-        # recreated) -- refresh once and retry before giving up.
-        CACHED_DB_PASSWORD="$(get_db_password)"
-
-        if [[ -n "$CACHED_DB_PASSWORD" ]]; then
-            count="$(
-                compose exec -T ac-database \
-                    mysql -uroot -p"$CACHED_DB_PASSWORD" -N -B \
-                    -e "SELECT COUNT(*) FROM acore_characters.characters WHERE online = 1;" \
-                    2>/dev/null
-            )"
-        fi
-
-    fi
-
-    if [[ ! "$count" =~ ^[0-9]+$ ]]; then
-        echo "-1"
+    if [[ -n "$CACHED_DB_PASSWORD" ]] &&
+       players_online_query "$CACHED_DB_PASSWORD"; then
         return
     fi
 
-    echo "$count"
+    PLAYERS_ONLINE_COUNT="-1"
 }
 
 check_services() {
@@ -11368,7 +11384,8 @@ has_connections() {
     # IPv4/IPv6 dual-stack, container tooling availability) by
     # using the same "online" flag AzerothCore itself maintains.
     local online
-    online="$(players_online)"
+    players_online
+    online="$PLAYERS_ONLINE_COUNT"
 
     if [[ "$online" == "-1" ]]; then
         # Couldn't read the DB password or the query failed --
@@ -13199,24 +13216,24 @@ backup_dispatch() {
 
 
 
-# Cached across calls within the same run -- the root password
-# doesn't change while ac-database keeps running.
-CACHED_DB_PASSWORD=""
+# CACHED_DB_PASSWORD (declared with AutoSleep's player check) keeps
+# the root password across calls within the same run -- it doesn't
+# change while ac-database keeps running.
 
 db_password() {
-
+    # Fills CACHED_DB_PASSWORD if needed. Called directly, not in
+    # $(...), so the password is kept for the next query.
     if [[ -z "$CACHED_DB_PASSWORD" ]]; then
         CACHED_DB_PASSWORD="$(get_db_password)"
     fi
-
-    echo "$CACHED_DB_PASSWORD"
+    [[ -n "$CACHED_DB_PASSWORD" ]]
 }
 
 account_db_query() {
     # $1 = SQL. Prints tab-separated result rows, no headers.
     local password
-    password="$(db_password)"
-    [[ -z "$password" ]] && return 1
+    db_password || return 1
+    password="$CACHED_DB_PASSWORD"
 
     compose exec -T ac-database \
         mysql -uroot -p"$password" -Nse "$1" \
@@ -13226,8 +13243,8 @@ account_db_query() {
 db_table() {
     # $1 = SQL. Prints a pretty ASCII table (with headers).
     local password
-    password="$(db_password)"
-    [[ -z "$password" ]] && return 1
+    db_password || return 1
+    password="$CACHED_DB_PASSWORD"
 
     compose exec -T ac-database \
         mysql -uroot -p"$password" -t -e "$1" \
@@ -13237,8 +13254,8 @@ db_table() {
 db_exec() {
     # $1 = SQL. Runs it, discarding output. Returns mysql's exit code.
     local password
-    password="$(db_password)"
-    [[ -z "$password" ]] && return 1
+    db_password || return 1
+    password="$CACHED_DB_PASSWORD"
 
     compose exec -T ac-database \
         mysql -uroot -p"$password" -e "$1" \
@@ -14048,6 +14065,10 @@ cmd_delete() {
 
 account_menu() {
 
+    # Read the DB password once here: the queries run in $(...) and
+    # couldn't keep it themselves.
+    db_password || true
+
     while true; do
 
         header "AzerothCore Account"
@@ -14096,6 +14117,8 @@ account_usage() {
 # ============================================================
 
 account_dispatch() {
+
+    [[ "${1:-menu}" == "menu" ]] || db_password || true   # see account_menu
 
     case "${1:-menu}" in
         menu)     account_menu ;;
