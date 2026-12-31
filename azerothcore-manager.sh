@@ -9295,7 +9295,7 @@ PLAYERBOTS_SETTINGS=(
     "gear|RandomGearLoweringChance|Chance of less-optimized gear|float|0|1|Chance a random bot gets less-than-optimized gear. 0 = never, 1 = always."
     "gear|LimitGearExpansion|Limit gear by expansion|onoff|0|1|On = bots don't equip TBC gear until 61 or WotLK gear until 71."
 
-    "gear|NeedRolls|Need rolls|bundle:LootNeedRollLevel=2/1,LootRollRecipe=1/0|0|1|On = bots roll Need on upgrades and new recipes (competing with you). Off = they never Need."
+    "gear|NeedRolls|Need rolls|bundle:LootNeedRollLevel=2/1|0|1|On = bots roll Need on upgrades (competing with you). Off = they never Need."
     "gear|LootGreedRollLevel|Greed rolls|onoff|0|1|On = bots roll Greed on other items they can use (sell...). Off = they pass."
 
     "chat|RandomBotTalk|Bots talk (say, yell, General, LFG)|onoff|0|1|Playerbots' own fixed phrases."
@@ -9321,7 +9321,6 @@ PLAYERBOTS_RECOMMENDED=(
     "RandomGearLoweringChance|0.75"
     "LootNeedRollLevel|2"
     "LootGreedRollLevel|1"
-    "LootRollRecipe|1"
     "SyncLevelWithPlayers|1"
     "RandomBotConcentrateInPlayerZone|1"
     "ResetBotLevel.Enabled|1"
@@ -9332,7 +9331,6 @@ PLAYERBOTS_RECOMMENDED_PERF=(
     MaxMovementSearchTime AutoGearQualityLimit RandomGearQualityLimit
     RandomGearScoreLimit RandomGearLoweringChance
     LootNeedRollLevel LootGreedRollLevel
-    LootRollRecipe
 )
 
 # Settings shown as one that set a second key too: shown|also-set.
