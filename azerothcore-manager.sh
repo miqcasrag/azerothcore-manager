@@ -9265,7 +9265,7 @@ PLAYERBOTS_GROUPS=(
     "random|Population|count, levels, zones"
     "perf|Activity|bots online, active bots, movement"
     "reset|Level reset|bots start again at max level"
-    "gear|Gear|quality limits"
+    "gear|Gear & Loot|quality limits, Need or Greed"
     "chat|Chat|talk, emotes, broadcasts"
 )
 
@@ -9295,6 +9295,9 @@ PLAYERBOTS_SETTINGS=(
     "gear|RandomGearLoweringChance|Chance of less-optimized gear|float|0|1|Chance a random bot gets less-than-optimized gear. 0 = never, 1 = always."
     "gear|LimitGearExpansion|Limit gear by expansion|onoff|0|1|On = bots don't equip TBC gear until 61 or WotLK gear until 71."
 
+    "gear|NeedRolls|Need rolls|bundle:LootNeedRollLevel=2/1,LootRollRecipe=1/0|0|1|On = bots roll Need on upgrades and new recipes (competing with you). Off = they never Need."
+    "gear|LootGreedRollLevel|Greed rolls|onoff|0|1|On = bots roll Greed on other items they can use (sell...). Off = they pass."
+
     "chat|RandomBotTalk|Bots talk (say, yell, General, LFG)|onoff|0|1|Playerbots' own fixed phrases."
     "chat|RandomBotSayWithoutMaster|Bots without a master say lines|onoff|0|1|On = bots that aren't in a group with you talk as well."
     "chat|EnableBroadcasts|Broadcasts (loot, level-ups, LFG...)|onoff|0|1|Selling, looking for group, level-ups, loot... in General and Trade. No CPU cost."
@@ -9316,6 +9319,9 @@ PLAYERBOTS_RECOMMENDED=(
     "RandomGearQualityLimit|3"
     "RandomGearScoreLimit|213"
     "RandomGearLoweringChance|0.75"
+    "LootNeedRollLevel|2"
+    "LootGreedRollLevel|1"
+    "LootRollRecipe|1"
     "SyncLevelWithPlayers|1"
     "RandomBotConcentrateInPlayerZone|1"
     "ResetBotLevel.Enabled|1"
@@ -9325,6 +9331,8 @@ PLAYERBOTS_RECOMMENDED_PERF=(
     DisabledWithoutRealPlayer DisableMoveSplinePath
     MaxMovementSearchTime AutoGearQualityLimit RandomGearQualityLimit
     RandomGearScoreLimit RandomGearLoweringChance
+    LootNeedRollLevel LootGreedRollLevel
+    LootRollRecipe
 )
 
 # Settings shown as one that set a second key too: shown|also-set.
@@ -9339,6 +9347,23 @@ playerbots_linked_key() {
         IFS="|" read -r name other <<< "$entry"
         [[ "$name" == "$1" ]] && { echo "$other"; return; }
     done
+}
+
+# A "bundle:" setting is one on/off switch over several keys, each
+# written as key=on-value/off-value.
+playerbots_bundle_state() {
+    # $1 = bundle type, $2 = playerbots.conf, $3 = key prefix.
+    # Prints on, off or custom.
+    local part key values value on=1 off=1
+    local -a parts=()
+    IFS="," read -r -a parts <<< "${1#bundle:}"
+    for part in "${parts[@]}"; do
+        key="${part%%=*}" values="${part#*=}"
+        value="$(read_key_value "$2" "$3.$key")"
+        [[ "$value" == "${values%/*}" ]] || on=0
+        [[ "$value" == "${values#*/}" ]] || off=0
+    done
+    if (( on )); then echo on; elif (( off )); then echo off; else echo custom; fi
 }
 
 playerbots_conf_path() {
@@ -9450,6 +9475,11 @@ show_playerbots_group() {
         default="$(playerbots_default_value "$conf" "$name")"
         [[ -n "$default" ]] && default="$(playerbots_display_value "$default" "$type")"
 
+        if [[ "$type" == bundle:* ]]; then
+            current="$(playerbots_bundle_state "$type" "$conf" "$prefix")"
+            default="off"
+        fi
+
         printf "  %-3s %-38s %9s %9s\n" "$i" "$label" "$current" "${default:--}"
         i=$((i + 1))
 
@@ -9476,8 +9506,34 @@ change_playerbots_setting() {
     rec="$(playerbots_recommended_value "$name")"
 
     echo
-    echo "  $label ($prefix.$name)"
+    if [[ "$type" == bundle:* ]]; then
+        echo "  $label"        # not a key of its own
+    else
+        echo "  $label ($prefix.$name)"
+    fi
     echo "  $note"
+
+    # Bundles: one toggle over several keys.
+    if [[ "$type" == bundle:* ]]; then
+
+        local state part key values
+        local -a parts=()
+        state="$(playerbots_bundle_state "$type" "$conf" "$prefix")"
+        IFS="," read -r -a parts <<< "${type#bundle:}"
+
+        echo
+        for part in "${parts[@]}"; do
+            key="${part%%=*}" values="${part#*=}"
+            # From on: back to the off values. From off or custom: on.
+            [[ "$state" == "on" ]] && value="${values#*/}" || value="${values%/*}"
+            conf_set_value "$conf" "$prefix.$key" "$value"
+            echo "  $prefix.$key = $value"
+        done
+
+        success "$label: $([[ "$state" == "on" ]] && echo off || echo on)."
+        warning "Restart ac-worldserver for the change to take effect."
+        return 0
+    fi
 
     # Switches: one toggle.
     if [[ "$type" == "onoff" ]]; then
@@ -9758,12 +9814,19 @@ playerbots_configure_menu() {
                 ;;
 
             d|D)
-                local name prefix default current skipped=0 changes=0 k
+                local name type prefix default current skipped=0 changes=0 k
                 local -a keys=()
                 prefix="$(playerbots_prefix "$conf")"
 
                 for entry in "${PLAYERBOTS_SETTINGS[@]}"; do
-                    IFS="|" read -r _ name _ <<< "$entry"
+                    IFS="|" read -r _ name _ type _ <<< "$entry"
+                    if [[ "$type" == bundle:* ]]; then
+                        local part
+                        local -a parts=()
+                        IFS="," read -r -a parts <<< "${type#bundle:}"
+                        for part in "${parts[@]}"; do keys+=("${part%%=*}"); done
+                        continue
+                    fi
                     keys+=("$name")
                     k="$(playerbots_linked_key "$name")"
                     [[ -n "$k" ]] && keys+=("$k")
